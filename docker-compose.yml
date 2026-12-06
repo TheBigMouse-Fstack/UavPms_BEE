@@ -18,18 +18,8 @@ x-service-environment: &service-environment
   Brevo__FromEmail: ${BREVO_FROM_EMAIL}
   Brevo__FromName: ${BREVO_FROM_NAME:-UavPms System}
 
-  SendGrid__ApiKey: ${SENDGRID_API_KEY}
-  SendGrid__FromEmail: ${SENDGRID_FROM_EMAIL}
-  SendGrid__FromName: ${SENDGRID_FROM_NAME}
-
-  Cors__AllowedOrigins__0: ${CORS_ALLOWED_ORIGIN_0:-http://localhost:3000}
-  Cors__AllowedOrigins__1: ${CORS_ALLOWED_ORIGIN_1:-http://localhost:5173}
-  Cors__AllowedOrigins__2: ${CORS_ALLOWED_ORIGIN_2:-http://localhost:5194}
-  Cors__AllowedOrigins__3: ${CORS_ALLOWED_ORIGIN_3:-https://seppms.vercel.app}
-  Cors__AllowedOrigins__4: ${CORS_ALLOWED_ORIGIN_4:-https://uavpms.ddns.net}
-
   AIService__ServiceKey: ${AIService_ServiceKey}
-  InternalServices__SharedKey: ${INTERNAL_SERVICES_SHARED_KEY:?INTERNAL_SERVICES_SHARED_KEY must be set in .env}
+  InternalServices__SharedKey: ${INTERNAL_SERVICES_SHARED_KEY:-}
 
   # Demo AI worker (no real model deployed yet): results go through the real callback path, so anomalies,
   # alerts and notifications are stored for real. Defaults to false on production so it never competes with
@@ -131,12 +121,6 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
       Gateway__UseLocalDownstreams: ${GATEWAY_USE_LOCAL_DOWNSTREAMS:-false}
-
-      Cors__AllowedOrigins__0: ${CORS_ALLOWED_ORIGIN_0:-http://localhost:3000}
-      Cors__AllowedOrigins__1: ${CORS_ALLOWED_ORIGIN_1:-http://localhost:5173}
-      Cors__AllowedOrigins__2: ${CORS_ALLOWED_ORIGIN_2:-http://localhost:5194}
-      Cors__AllowedOrigins__3: ${CORS_ALLOWED_ORIGIN_3:-https://seppms.vercel.app}
-      Cors__AllowedOrigins__4: ${CORS_ALLOWED_ORIGIN_4:-https://uavpms.ddns.net}
 
     depends_on:
       - identityservice

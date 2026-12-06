@@ -18,12 +18,17 @@ using UavPms.NotificationService.Domain.Interfaces.Repositories;
 using UavPms.NotificationService.Domain.Interfaces.Services;
 using UavPms.NotificationService.Domain.Models.Monitor;
 using UavPms.NotificationService.Infrastructure.Persistence;
+using UavPms.Shared.Contracts.Constants;
 using Xunit;
 
 namespace UavPms.NotificationService.Tests.Features.Jobs;
 
 public class NotificationJobsTests
 {
+    // Email chỉ gửi cho loại khẩn (spec §5.6), nên các ca gửi email dùng loại khẩn thật.
+    private static readonly string EmergencyType =
+        NotificationTypes.WithUrgency(NotificationTypes.MaintenanceAssigned, isEmergency: true);
+
     private readonly Mock<IServiceScopeFactory> _scopeFactoryMock;
     private readonly Mock<IServiceScope> _scopeMock;
     private readonly Mock<IServiceProvider> _serviceProviderMock;
@@ -60,7 +65,7 @@ public class NotificationJobsTests
             User = user,
             Title = "Thông báo kiểm tra",
             Body = "Nhiệm vụ kiểm tra hoàn tất.",
-            PushedAt = null
+            Type = EmergencyType, PushedAt = null
         };
 
         var notifRepoMock = new Mock<INotificationRepository>();
@@ -68,7 +73,7 @@ public class NotificationJobsTests
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync())
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
             .ReturnsAsync(new List<Notification> { notification });
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
@@ -88,6 +93,86 @@ public class NotificationJobsTests
         uowMock.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(30, true)]
+    public async Task NOTIF_JOB_023_FailedEmail_RetriedWithinWindow_GivenUpAfter(int ageHours, bool expectedGivenUp)
+    {
+        // Hangfire 1 worker: email lỗi thử lại mãi từng làm mỗi lượt chạy ~18 phút và hàng đợi tồn hơn 50.000 job.
+        var user = new User { Id = Guid.NewGuid(), Email = "tech@example.com" };
+        var notification = new Notification
+        {
+            Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = "T", Body = "B", Type = EmergencyType,
+            SentAt = DateTime.UtcNow.AddHours(-ageHours)
+        };
+        var notifRepoMock = new Mock<INotificationRepository>();
+        var emailServiceMock = new Mock<IEmailService>();
+        var uowMock = new Mock<IUnitOfWork>();
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
+            .ReturnsAsync(new List<Notification> { notification });
+        emailServiceMock.Setup(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .ThrowsAsync(new Exception("provider down"));
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IEmailService))).Returns(emailServiceMock.Object);
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUnitOfWork))).Returns(uowMock.Object);
+
+        await new PushNotificationsJob(new Mock<ILogger<PushNotificationsJob>>().Object, _scopeFactoryMock.Object).Execute();
+
+        (notification.PushedAt != null).Should().Be(expectedGivenUp);
+        // Mỗi lượt chỉ lấy một lô có giới hạn để lượt chạy luôn ngắn.
+        notifRepoMock.Verify(r => r.GetUnpushedNotificationsWithActiveUserAsync(PushNotificationsJob.MaxNotificationsPerRun), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("MISSION_CHECKIN_OVERDUE")]
+    [InlineData("EMERGENCY_DEFECT_REVIEW_OVERDUE")]
+    [InlineData("MAINTENANCE_OVERDUE")]
+    [InlineData("MAINTENANCE_DUE_SOON_EMERGENCY")]
+    public void NOTIF_JOB_021_OverdueAndEmergencyTypes_SendEmail(string type)
+    {
+        // Spec §5.6: các mốc quá hạn và nhắc hạn phiếu Emergency gửi kèm email.
+        NotificationTypes.SendsEmail(type).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("MAINTENANCE_DUE_SOON")]
+    [InlineData("MISSION_CONFIRMATION_OVERDUE")]
+    [InlineData(null)]
+    public void NOTIF_JOB_022_NormalReminderTypes_DoNotSendEmail(string? type)
+    {
+        NotificationTypes.SendsEmail(type).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("MISSION_READY")]
+    [InlineData("MAINTENANCE_ASSIGNED")]
+    [InlineData("MISSION_CONFIRMATION_OVERDUE")]
+    public async Task NOTIF_JOB_020_PushNotificationsJob_NonEmergencyType_ShouldNotEmailButMarkPushed(string type)
+    {
+        // Arrange: loại không khẩn chỉ đi SignalR + DB, job chỉ đánh dấu để không quét lại.
+        var user = new User { Id = Guid.NewGuid(), Email = "manager@example.com" };
+        var notification = new Notification { Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = "T", Body = "B", Type = type };
+
+        var notifRepoMock = new Mock<INotificationRepository>();
+        var emailServiceMock = new Mock<IEmailService>();
+        var uowMock = new Mock<IUnitOfWork>();
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
+            .ReturnsAsync(new List<Notification> { notification });
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IEmailService))).Returns(emailServiceMock.Object);
+        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUnitOfWork))).Returns(uowMock.Object);
+
+        var job = new PushNotificationsJob(new Mock<ILogger<PushNotificationsJob>>().Object, _scopeFactoryMock.Object);
+
+        // Act
+        await job.Execute();
+
+        // Assert
+        emailServiceMock.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+        notification.PushedAt.Should().NotBeNull();
+        uowMock.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task NOTIF_JOB_002_PushNotificationsJob_MissingUserEmail_ShouldLogWarningAndMarkPushedToAvoidInfiniteRetry()
     {
@@ -100,7 +185,7 @@ public class NotificationJobsTests
             User = user,
             Title = "Cảnh báo khẩn cấp",
             Body = "Nội dung cảnh báo.",
-            PushedAt = null
+            Type = EmergencyType, PushedAt = null
         };
 
         var notifRepoMock = new Mock<INotificationRepository>();
@@ -108,7 +193,7 @@ public class NotificationJobsTests
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync())
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
             .ReturnsAsync(new List<Notification> { notification });
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
@@ -136,7 +221,7 @@ public class NotificationJobsTests
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync())
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
             .ReturnsAsync(new List<Notification>());
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
@@ -161,20 +246,20 @@ public class NotificationJobsTests
         var user2 = new User { Id = Guid.NewGuid(), Email = "user2@example.com" };
         var user3 = new User { Id = Guid.NewGuid(), Email = "user3@example.com" };
 
-        var notif1 = new Notification { Id = Guid.NewGuid(), UserId = user1.Id, User = user1, Title = "T1", Body = "B1", PushedAt = null };
-        var notif2 = new Notification { Id = Guid.NewGuid(), UserId = user2.Id, User = user2, Title = "T2", Body = "B2", PushedAt = null };
-        var notif3 = new Notification { Id = Guid.NewGuid(), UserId = user3.Id, User = user3, Title = "T3", Body = "B3", PushedAt = null };
+        var notif1 = new Notification { Id = Guid.NewGuid(), UserId = user1.Id, User = user1, Title = "T1", Body = "B1", Type = EmergencyType, PushedAt = null };
+        var notif2 = new Notification { Id = Guid.NewGuid(), UserId = user2.Id, User = user2, Title = "T2", Body = "B2", Type = EmergencyType, PushedAt = null };
+        var notif3 = new Notification { Id = Guid.NewGuid(), UserId = user3.Id, User = user3, Title = "T3", Body = "B3", Type = EmergencyType, PushedAt = null };
 
         var notifRepoMock = new Mock<INotificationRepository>();
         var emailServiceMock = new Mock<IEmailService>();
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync())
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
             .ReturnsAsync(new List<Notification> { notif1, notif2, notif3 });
 
         emailServiceMock.Setup(e => e.SendEmailAsync(user1.Email, notif1.Title, notif1.Body)).Returns(Task.CompletedTask);
-        emailServiceMock.Setup(e => e.SendEmailAsync(user2.Email, notif2.Title, notif2.Body)).ThrowsAsync(new Exception("SendGrid Failure"));
+        emailServiceMock.Setup(e => e.SendEmailAsync(user2.Email, notif2.Title, notif2.Body)).ThrowsAsync(new Exception("Brevo Failure"));
         emailServiceMock.Setup(e => e.SendEmailAsync(user3.Email, notif3.Title, notif3.Body)).Returns(Task.CompletedTask);
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
@@ -205,7 +290,7 @@ public class NotificationJobsTests
             User = null, // Deleted user filtered out by query filter
             Title = "Thông báo người dùng đã xóa",
             Body = "Nội dung",
-            PushedAt = null
+            Type = EmergencyType, PushedAt = null
         };
 
         var notifRepoMock = new Mock<INotificationRepository>();
@@ -213,7 +298,7 @@ public class NotificationJobsTests
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync())
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>()))
             .ReturnsAsync(new List<Notification> { notification });
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
@@ -246,7 +331,7 @@ public class NotificationJobsTests
                 User = user,
                 Title = $"Title {i}",
                 Body = $"Body {i}",
-                PushedAt = null
+                Type = EmergencyType, PushedAt = null
             });
         }
 
@@ -255,7 +340,7 @@ public class NotificationJobsTests
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync()).ReturnsAsync(batch);
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>())).ReturnsAsync(batch);
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(IEmailService))).Returns(emailServiceMock.Object);
@@ -273,20 +358,20 @@ public class NotificationJobsTests
     }
 
     [Fact]
-    public async Task NOTIF_JOB_019_PushNotificationsJob_SendGridRateLimit429_ShouldCatchAndLeaveUnpushedForNextMinutelyRun()
+    public async Task NOTIF_JOB_019_PushNotificationsJob_BrevoRateLimit429_ShouldCatchAndLeaveUnpushedForNextMinutelyRun()
     {
         // Arrange
         var user = new User { Id = Guid.NewGuid(), Email = "user@test.com" };
-        var notif = new Notification { Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = "T", Body = "B", PushedAt = null };
+        var notif = new Notification { Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = "T", Body = "B", Type = EmergencyType, PushedAt = null };
 
         var notifRepoMock = new Mock<INotificationRepository>();
         var emailServiceMock = new Mock<IEmailService>();
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync()).ReturnsAsync(new List<Notification> { notif });
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>())).ReturnsAsync(new List<Notification> { notif });
         emailServiceMock.Setup(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ThrowsAsync(new Exception("SendGrid returned status code TooManyRequests for sending email to user@test.com"));
+            .ThrowsAsync(new HttpRequestException("Brevo returned status code 429 (TooManyRequests)."));
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(IEmailService))).Returns(emailServiceMock.Object);
@@ -309,14 +394,14 @@ public class NotificationJobsTests
         var title = "⚠️ Cảnh báo khẩn cấp: Kiểm tra đường dây 500kV";
         var body = "Phát hiện khuyết tật cách điện tại cột điện #105 cung đoạn Thạnh Mỹ - Pleiku.";
         var user = new User { Id = Guid.NewGuid(), Email = "inspector@test.com" };
-        var notif = new Notification { Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = title, Body = body, PushedAt = null };
+        var notif = new Notification { Id = Guid.NewGuid(), UserId = user.Id, User = user, Title = title, Body = body, Type = EmergencyType, PushedAt = null };
 
         var notifRepoMock = new Mock<INotificationRepository>();
         var emailServiceMock = new Mock<IEmailService>();
         var uowMock = new Mock<IUnitOfWork>();
         var loggerMock = new Mock<ILogger<PushNotificationsJob>>();
 
-        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync()).ReturnsAsync(new List<Notification> { notif });
+        notifRepoMock.Setup(r => r.GetUnpushedNotificationsWithActiveUserAsync(It.IsAny<int>())).ReturnsAsync(new List<Notification> { notif });
 
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(INotificationRepository))).Returns(notifRepoMock.Object);
         _serviceProviderMock.Setup(sp => sp.GetService(typeof(IEmailService))).Returns(emailServiceMock.Object);
@@ -329,282 +414,6 @@ public class NotificationJobsTests
 
         // Assert
         emailServiceMock.Verify(e => e.SendEmailAsync(user.Email, title, body), Times.Once);
-    }
-
-    #endregion
-
-    #region Function B & Edge Cases: DailySummaryJob
-
-    [Fact]
-    public async Task NOTIF_JOB_006_DailySummaryJob_ShouldCreateSummaryForAdminsAndManagers()
-    {
-        // Arrange
-        var admin = new User { Id = Guid.NewGuid(), FullName = "Admin User" };
-        var manager = new User { Id = Guid.NewGuid(), FullName = "Manager User" };
-
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new MonitorSummaryModel { TotalMissions = 12, TotalInspections = 45, TotalDefects = 8, CriticalDefects = 2 });
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>()))
-            .ReturnsAsync((new List<RecentDefectModel>(), 8));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<ActiveAlertModel> { new ActiveAlertModel(), new ActiveAlertModel(), new ActiveAlertModel() });
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { admin });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User> { manager });
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd =>
-            cmd.UserId == admin.Id &&
-            cmd.Type == "DailySummary" &&
-            cmd.ReferenceType == "System" &&
-            cmd.Title == "📊 Báo cáo tổng hợp hàng ngày" &&
-            cmd.Body.Contains("Tổng nhiệm vụ: 12") &&
-            cmd.Body.Contains("Tổng kiểm tra: 45") &&
-            cmd.Body.Contains("Cảnh báo đang xử lý: 3") &&
-            cmd.Body.Contains("Khuyết tật phát hiện: 8 (nghiêm trọng: 2)")
-        ), It.IsAny<CancellationToken>()), Times.Once);
-
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd => cmd.UserId == manager.Id), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_007_DailySummaryJob_DualRoleUser_ShouldDeduplicateAndSendOnce()
-    {
-        // Arrange
-        var dualUser = new User { Id = Guid.NewGuid(), FullName = "Admin and Manager User" };
-
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new MonitorSummaryModel());
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>()))
-            .ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { dualUser });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User> { dualUser });
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert: DistinctBy ensured dualUser receives exactly ONE notification
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd => cmd.UserId == dualUser.Id), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_008_DailySummaryJob_ShouldExcludeOtherRoles()
-    {
-        // Arrange
-        var admin = new User { Id = Guid.NewGuid() };
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new MonitorSummaryModel());
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>())).ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { admin });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User>());
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert: Never queried Inspector, Analyst, Technician
-        userRepoMock.Verify(u => u.GetUsersByRoleAsync("Inspector"), Times.Never);
-        userRepoMock.Verify(u => u.GetUsersByRoleAsync("Analyst"), Times.Never);
-        userRepoMock.Verify(u => u.GetUsersByRoleAsync("Technician"), Times.Never);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_009_DailySummaryJob_WhenMonitorRepositoryThrows_ShouldCatchAndNotCrash()
-    {
-        // Arrange
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new Exception("Database down"));
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        Func<Task> act = async () => await job.Execute();
-
-        // Assert
-        await act.Should().NotThrowAsync();
-        mediatorMock.Verify(m => m.Send(It.IsAny<CreateNotificationCommand>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_010_DailySummaryJob_VietnamTimezoneUtcPlus7_ShouldFormatDateCorrectly()
-    {
-        // Arrange
-        var user = new User { Id = Guid.NewGuid() };
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new MonitorSummaryModel());
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>())).ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { user });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User>());
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert
-        var expectedDateStr = DateTime.UtcNow.AddHours(7).ToString("dd/MM/yyyy");
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd =>
-            cmd.Body.StartsWith($"Tổng kết hệ thống UAV-PMS ngày {expectedDateStr}:")
-        ), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_021_DailySummaryJob_ZeroStats_ShouldFormatCleanlyWithoutException()
-    {
-        // Arrange
-        var user = new User { Id = Guid.NewGuid() };
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new MonitorSummaryModel { TotalMissions = 0, TotalInspections = 0, TotalDefects = 0, CriticalDefects = 0 });
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>()))
-            .ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { user });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User>());
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd =>
-            cmd.Body.Contains("• Tổng nhiệm vụ: 0") &&
-            cmd.Body.Contains("• Tổng kiểm tra: 0") &&
-            cmd.Body.Contains("• Cảnh báo đang xử lý: 0") &&
-            cmd.Body.Contains("• Khuyết tật phát hiện: 0 (nghiêm trọng: 0)")
-        ), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_022_DailySummaryJob_NoAdminsOrManagers_ShouldCompleteWithZeroNotified()
-    {
-        // Arrange
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new MonitorSummaryModel());
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>())).ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User>());
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User>());
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        Func<Task> act = async () => await job.Execute();
-
-        // Assert
-        await act.Should().NotThrowAsync();
-        mediatorMock.Verify(m => m.Send(It.IsAny<CreateNotificationCommand>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task NOTIF_JOB_023_DailySummaryJob_ShouldSetReferenceTypeSystemAndTypeDailySummary()
-    {
-        // Arrange
-        var admin = new User { Id = Guid.NewGuid() };
-        var monitorRepoMock = new Mock<IMonitorRepository>();
-        var userRepoMock = new Mock<IUserRepository>();
-        var mediatorMock = new Mock<ISender>();
-        var loggerMock = new Mock<ILogger<DailySummaryJob>>();
-
-        monitorRepoMock.Setup(m => m.GetSummaryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new MonitorSummaryModel());
-        monitorRepoMock.Setup(m => m.GetRecentDefectsAsync(1, 10, It.IsAny<CancellationToken>())).ReturnsAsync((new List<RecentDefectModel>(), 0));
-        monitorRepoMock.Setup(m => m.GetActiveAlertsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new List<ActiveAlertModel>());
-
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("SystemAdmin")).ReturnsAsync(new List<User> { admin });
-        userRepoMock.Setup(u => u.GetUsersByRoleAsync("Manager")).ReturnsAsync(new List<User>());
-
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IMonitorRepository))).Returns(monitorRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(IUserRepository))).Returns(userRepoMock.Object);
-        _serviceProviderMock.Setup(sp => sp.GetService(typeof(ISender))).Returns(mediatorMock.Object);
-
-        var job = new DailySummaryJob(loggerMock.Object, _scopeFactoryMock.Object);
-
-        // Act
-        await job.Execute();
-
-        // Assert
-        mediatorMock.Verify(m => m.Send(It.Is<CreateNotificationCommand>(cmd =>
-            cmd.Type == "DailySummary" &&
-            cmd.ReferenceType == "System" &&
-            cmd.ReferenceId == null
-        ), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     #endregion

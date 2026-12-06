@@ -8,6 +8,7 @@ using UavPms.OperationsService.Domain.Interfaces.Services;
 using UavPms.OperationsService.Infrastructure.Persistence;
 using UavPms.OperationsService.Infrastructure.Services;
 using UavPms.Shared.Contracts.Constants;
+using UavPms.Shared.Contracts.Events;
 
 namespace UavPms.OperationsService.IntegrationTests;
 
@@ -134,8 +135,22 @@ internal sealed class MissionWorld
     {
         var people = new List<MissionPersonnelAssignmentRequest> { new(inspectorId, "INSPECTOR", true) };
         people.AddRange(extra);
+        people = await WithAllRolesAsync(people);
         var assessmentId = await AddAssessmentAsync(start, end, people.Select(p => p.UserId), new[] { droneId });
         return await CreateMissionAsync(Request(assessmentId, people, new[] { droneId }));
+    }
+
+    /// <summary>
+    /// BR-039: nhiệm vụ cần người bắt buộc cho đủ Inspector, Analyst, Technician. Vai trò nào còn thiếu thì thêm một
+    /// người hợp lệ (đúng role tài khoản, có vùng) để test tập trung vào luồng đang kiểm.
+    /// </summary>
+    public async Task<List<MissionPersonnelAssignmentRequest>> WithAllRolesAsync(IEnumerable<MissionPersonnelAssignmentRequest> people)
+    {
+        var roster = people.ToList();
+        string? missing;
+        while ((missing = MissionAssignment.FirstMissingRequiredRole(roster.Select(p => (p.Role, p.IsRequired)))) != null)
+            roster.Add(new MissionPersonnelAssignmentRequest(await AddUserAsync(AccountRoleFor(missing)), missing, true));
+        return roster;
     }
 
     public async Task<T> As<T>(Guid userId, string role, Func<MissionLifecycleService, Task<T>> action)
@@ -183,13 +198,71 @@ internal sealed class MissionWorld
     public Task<List<ResourceBooking>> BookingsAsync(Guid missionId) => Read(db => db.ResourceBookings.AsNoTracking()
         .Where(b => b.MissionId == missionId).ToListAsync());
 
+    /// <summary>
+    /// Thông báo của nhiệm vụ chưa có sự kiện NotificationPushEvent trong outbox: những thông báo này chỉ hiện ở chuông
+    /// sau khi F5, nên mọi luồng nhiệm vụ phải trả về danh sách rỗng.
+    /// </summary>
+    public async Task<List<Guid>> NotificationsWithoutPushAsync(Guid missionId)
+    {
+        var notificationIds = await Read(db => db.Notifications.AsNoTracking()
+            .Where(n => n.ReferenceId == missionId).Select(n => n.Id).ToListAsync());
+        var payloads = await Read(db => db.OutboxMessages.AsNoTracking()
+            .Where(o => o.MessageType == nameof(NotificationPushEvent)).Select(o => o.Payload).ToListAsync());
+        var pushedIds = payloads
+            .Select(payload => System.Text.Json.JsonSerializer.Deserialize<NotificationPushEvent>(payload)!.NotificationId)
+            .ToHashSet();
+        return notificationIds.Where(id => !pushedIds.Contains(id)).ToList();
+    }
+
     public Task<Uav> DroneAsync(Guid droneId) => Read(db => db.Uavs.AsNoTracking().SingleAsync(u => u.Id == droneId));
 
-    /// <summary>Every required member accepts, so the mission becomes Assigned (BR-30).</summary>
+    /// <summary>
+    /// Every required member accepts with the account role matching their seat (FR-001: an Analyst seat is accepted by an
+    /// Analyst account), so the mission becomes Assigned (BR-30).
+    /// </summary>
     public async Task AcceptAllAsync(Mission mission)
     {
         foreach (var a in mission.Assignments.Where(a => a.Status == MissionAssignmentStatus.Active && a.IsRequired))
-            await AsInspector(a.UserId, s => s.AcceptAssignmentAsync(mission.Id, default));
+            await As(a.UserId, AccountRoleFor(a.AssignmentRole), s => s.AcceptAssignmentAsync(mission.Id, default));
+    }
+
+    /// <summary>Thành viên bắt buộc nào còn Pending thì Accept (dùng sau khi test đã tự cho một người nhận).</summary>
+    public async Task AcceptPendingAsync(Guid missionId)
+    {
+        var mission = await LoadMissionAsync(missionId);
+        var pending = mission.Assignments.Where(a =>
+            a.Status == MissionAssignmentStatus.Active && a.IsRequired && a.ResponseStatus == MissionAssignmentResponse.Pending);
+        foreach (var a in pending)
+            await As(a.UserId, AccountRoleFor(a.AssignmentRole), s => s.AcceptAssignmentAsync(missionId, default));
+    }
+
+    private static string AccountRoleFor(string assignmentRole) => assignmentRole.ToUpperInvariant() switch
+    {
+        MissionAssignment.AnalystRole => UserRoles.Analyst,
+        MissionAssignment.TechnicianRole => UserRoles.Technician,
+        _ => UserRoles.Inspector
+    };
+
+    /// <summary>Inspector check-in bằng GPS đúng tọa độ cột mục tiêu đầu tiên của nhiệm vụ (FR-007).</summary>
+    public async Task CheckInAtFirstTargetAsync(Guid inspectorId, Guid missionId)
+    {
+        var position = await Read(db => db.MissionTargets.AsNoTracking()
+            .Where(t => t.MissionId == missionId)
+            .OrderBy(t => t.Sequence)
+            .Select(t => t.Tower!.Geom)
+            .FirstAsync());
+        await AsInspector(inspectorId, s => s.CheckInAsync(missionId, position.Coordinate.Y, position.Coordinate.X, default));
+    }
+
+    /// <summary>FR-007/008: mọi thành viên Accept và mọi Inspector check-in GPS tại cột đầu tiên, nhiệm vụ sang Ready để bay.</summary>
+    public async Task ReadyAsync(Mission mission)
+    {
+        await AcceptAllAsync(mission);
+        var inspectors = mission.Assignments
+            .Where(a => a.Status == MissionAssignmentStatus.Active && a.HasRole(MissionAssignment.InspectorRole))
+            .Select(a => a.UserId);
+        foreach (var inspectorId in inspectors)
+            await CheckInAtFirstTargetAsync(inspectorId, mission.Id);
     }
 
     public static ICurrentUserServices Current(Guid userId, string role)

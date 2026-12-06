@@ -6,6 +6,9 @@ namespace UavPms.OperationsService.Application.Features.Assessments;
 
 public static class AssessmentMappingExtensions
 {
+    /// <summary>Mã hiển thị của hồ sơ đánh giá (chưa có cột mã riêng): PMA- + 8 ký tự đầu của Id, viết hoa.</summary>
+    public static string AssessmentCode(Guid assessmentId) => $"PMA-{assessmentId.ToString()[..8].ToUpperInvariant()}";
+
     public static PreMissionAssessmentDto ToDto(this PreMissionAssessment entity)
     {
         var statusStr = entity.Status.ToString();
@@ -17,7 +20,7 @@ public static class AssessmentMappingExtensions
                 a.TowerId,
                 a.Sequence,
                 a.Tower?.TowerCode,
-                a.Tower?.PoleType
+                a.Tower?.TowerType
             ))
             .ToList();
 
@@ -46,7 +49,7 @@ public static class AssessmentMappingExtensions
                 d.TechnicalHealth.ToString(),
                 d.TechnicalInspectionId,
                 d.ReasonCode,
-                d.Drone?.BatteryLevel ?? 100,
+                d.Drone?.BatteryLevel,
                 d.Suitability.ToString().ToUpperInvariant(),
                 d.EstimatedFlightsNeeded,
                 d.CoverageDistanceKm,
@@ -57,6 +60,8 @@ public static class AssessmentMappingExtensions
             .ToList();
 
         var isReadyOrCompleted = entity.Status is PreMissionAssessmentStatus.Ready or PreMissionAssessmentStatus.Completed;
+        var requiredDrones = AssessmentFindings.ReadDroneCount(entity.Findings);
+        var hasRequiredDrones = entity.DroneCandidates.Count(d => d.IsEligible) >= requiredDrones;
 
         var siteCheck = new AssessmentCheckResultDto(
             (isReadyOrCompleted || entity.SiteFeasibilityStatus == ReadinessCheckStatus.Passed) ? "PASS" : "FAIL",
@@ -65,29 +70,21 @@ public static class AssessmentMappingExtensions
         );
 
         var uavCheck = new AssessmentCheckResultDto(
-            (isReadyOrCompleted || entity.DroneCandidates.Any(d => d.IsEligible)) ? "PASS" : "FAIL",
-            (isReadyOrCompleted || entity.DroneCandidates.Any(d => d.IsEligible)) ? null : "Chưa có UAV nào đạt hạn kiểm định hoặc khả dụng trong khung giờ này.",
+            (isReadyOrCompleted || hasRequiredDrones) ? "PASS" : "FAIL",
+            (isReadyOrCompleted || hasRequiredDrones) ? null : "Chưa đủ UAV đạt hạn kiểm định hoặc khả dụng trong khung giờ này.",
             entity.UpdatedAt ?? entity.CreatedAt
         );
 
         var technicalCheck = new AssessmentCheckResultDto(
-            (isReadyOrCompleted || ((entity.OverallTechnicalHealth is TechnicalHealth.Healthy or TechnicalHealth.Warning) && entity.DroneCandidates.Any(d => d.IsEligible))) ? "PASS" : "FAIL",
-            (isReadyOrCompleted || ((entity.OverallTechnicalHealth is TechnicalHealth.Healthy or TechnicalHealth.Warning) && entity.DroneCandidates.Any(d => d.IsEligible))) ? null : "Cần thực hiện kiểm định kỹ thuật tự động (BIST/Telemetry) trước khi bay.",
+            (isReadyOrCompleted || ((entity.OverallTechnicalHealth is TechnicalHealth.Healthy or TechnicalHealth.Warning) && hasRequiredDrones)) ? "PASS" : "FAIL",
+            (isReadyOrCompleted || ((entity.OverallTechnicalHealth is TechnicalHealth.Healthy or TechnicalHealth.Warning) && hasRequiredDrones)) ? null : "Chưa đủ UAV ở trạng thái Ready; kiểm tra kỹ thuật được thực hiện tại Chi tiết Drone.",
             entity.UpdatedAt ?? entity.CreatedAt
         );
 
-        int reqInsp = 1, reqAna = 1, reqTech = 1;
-        if (!string.IsNullOrEmpty(entity.Findings))
-        {
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(entity.Findings);
-                if (doc.RootElement.TryGetProperty("requiredInspectors", out var p1) && p1.TryGetInt32(out var v1)) reqInsp = Math.Max(1, v1);
-                if (doc.RootElement.TryGetProperty("requiredAnalysts", out var p2) && p2.TryGetInt32(out var v2)) reqAna = Math.Max(1, v2);
-                if (doc.RootElement.TryGetProperty("requiredTechnicians", out var p3) && p3.TryGetInt32(out var v3)) reqTech = Math.Max(1, v3);
-            }
-            catch { }
-        }
+        var headcount = AssessmentFindings.ReadHeadcount(entity.Findings);
+        var reqInsp = headcount.Inspectors;
+        var reqAna = headcount.Analysts;
+        var reqTech = headcount.Technicians;
 
         var hasReqPersonnel = isReadyOrCompleted || (
             entity.PersonnelCandidates.Count(p => p.IsEligible && string.Equals(p.Role, "Inspector", StringComparison.OrdinalIgnoreCase)) >= reqInsp &&
@@ -103,7 +100,7 @@ public static class AssessmentMappingExtensions
 
         return new PreMissionAssessmentDto(
             entity.Id,
-            $"PMA-{entity.Id.ToString()[..8].ToUpperInvariant()}",
+            AssessmentCode(entity.Id),
             entity.ManagerId,
             entity.RegionId,
             entity.Region?.Name ?? entity.RegionId.ToString(),
@@ -114,7 +111,7 @@ public static class AssessmentMappingExtensions
             entity.ValidUntil,
             entity.Version,
             entity.Mission?.Id,
-            entity.Findings,
+            AssessmentFindings.WithWeatherGustAlias(entity.Findings),
             entity.SiteFeasibilityStatus.ToString(),
             entity.EvaluationPolicyVersion,
             entity.IdempotencyKey,
@@ -128,7 +125,11 @@ public static class AssessmentMappingExtensions
             personnelCheck,
             entity.CreatedAt,
             entity.UpdatedAt,
-            entity.Manager?.FullName ?? entity.Manager?.Email
+            entity.Manager?.FullName ?? entity.Manager?.Email,
+            reqInsp,
+            reqAna,
+            reqTech,
+            requiredDrones
         );
     }
 
@@ -184,7 +185,9 @@ public static class AssessmentMappingExtensions
             entity.StartedAt,
             entity.CompletedAt,
             entity.ValidUntil,
-            metrics
+            metrics,
+            DroneReadiness.FromHealth(entity.Health),
+            DroneInspectionSnapshot.ReadMissingMetrics(entity.RawSnapshot)
         );
     }
 }

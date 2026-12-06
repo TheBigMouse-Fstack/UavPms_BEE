@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using UavPms.OperationsService.Application.Features.Assessments;
 using UavPms.OperationsService.Application.Features.Assessments.DTOs;
+using UavPms.OperationsService.Application.Common.Exceptions;
 using UavPms.OperationsService.Infrastructure.Services;
 using UavPms.Shared.Contracts.Constants;
 
@@ -20,7 +21,8 @@ namespace UavPms.OperationsService.API.Controllers;
 [Authorize]
 public sealed class PreMissionAssessmentV2Controller : ControllerBase
 {
-    private const string AssessmentReaders = $"{UserRoles.AdminManagerInspector},{UserRoles.Technician}";
+    // BD-07: mọi role được ĐỌC Pre-Mission trong vùng được gán; ghi chỉ SystemAdmin/Manager. Service kiểm tra vùng.
+    private const string AssessmentReaders = UserRoles.AllAuthenticatedRoles;
 
     private readonly PreMissionAssessmentService _service;
     private readonly ISender? _mediator;
@@ -35,6 +37,8 @@ public sealed class PreMissionAssessmentV2Controller : ControllerBase
     [Authorize(Roles = UserRoles.AdminAndManager)]
     public async Task<IActionResult> Create([FromBody] CreateAssessmentRequest request, CancellationToken ct)
     {
+        if (request.HasLegacyDroneIds)
+            throw new BusinessRuleException("MF01_DRONE_IDS_NOT_ALLOWED", "MF01 nhận số lượng UAV qua maxDronesLimit; chọn UAV tại MF02.");
         var assessment = await _service.CreateAsync(
             request.RegionId,
             request.PlannedStart,
@@ -43,9 +47,10 @@ public sealed class PreMissionAssessmentV2Controller : ControllerBase
             request.BoundaryWkt,
             request.IdempotencyKey,
             ct,
-            request.RequiredInspectors ?? 1,
-            request.RequiredAnalysts ?? 1,
-            request.RequiredTechnicians ?? 1,
+            // Thiếu số lượng = 0 để service trả 400 INVALID_ROLE_HEADCOUNT thay vì ngầm mặc định 1.
+            request.InspectorCount ?? 0,
+            request.AnalystCount ?? 0,
+            request.TechnicianCount ?? 0,
             request.MaxDronesLimit ?? 1);
         return Ok(assessment.ToDto());
     }
@@ -59,15 +64,7 @@ public sealed class PreMissionAssessmentV2Controller : ControllerBase
         [FromQuery] string? search = null,
         CancellationToken ct = default)
     {
-        var list = await _service.ListAsync(status, ct);
-        if (!string.IsNullOrWhiteSpace(search))
-        {
-            var s = search.Trim().ToLowerInvariant();
-            list = list.Where(a =>
-                (a.Findings != null && a.Findings.ToLowerInvariant().Contains(s)) ||
-                (a.EvaluationPolicyVersion != null && a.EvaluationPolicyVersion.ToLowerInvariant().Contains(s))
-            ).ToList();
-        }
+        var list = await _service.ListAsync(status, search, ct);
 
         var pagedList = list.Skip((Math.Max(1, page) - 1) * pageSize).Take(pageSize).ToList();
         return Ok(pagedList.Select(a => a.ToDto()));
@@ -91,9 +88,11 @@ public sealed class PreMissionAssessmentV2Controller : ControllerBase
 
     [HttpPost("{id:guid}/re-evaluate")]
     [Authorize(Roles = UserRoles.AdminAndManager)]
-    public async Task<IActionResult> ReEvaluate(Guid id, CancellationToken ct)
+    public async Task<IActionResult> ReEvaluate(Guid id, [FromBody] ReEvaluateAssessmentRequest? request, CancellationToken ct)
     {
-        var assessment = await _service.EvaluateAsync(id, ct);
+        if (request?.HasLegacyDroneIds == true)
+            throw new BusinessRuleException("MF01_DRONE_IDS_NOT_ALLOWED", "MF01 nhận số lượng UAV qua maxDronesLimit; chọn UAV tại MF02.");
+        var assessment = await _service.ReEvaluateAsync(id, request, ct);
         return Ok(assessment.ToDto());
     }
 
@@ -148,7 +147,7 @@ public sealed class PreMissionAssessmentV2Controller : ControllerBase
 
     /// <summary>Read-only: returns the stored result of the last evaluation. Use POST {id}/re-evaluate to refresh it.</summary>
     [HttpGet("{id:guid}/resource-readiness")]
-    [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    [Authorize(Roles = AssessmentReaders)]
     public async Task<IActionResult> GetResourceReadiness(Guid id, CancellationToken ct)
     {
         if (_mediator != null)

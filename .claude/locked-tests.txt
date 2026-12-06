@@ -1,0 +1,126 @@
+# Tier 1 RED-Locked Acceptance / Gate 5 Test Paths (relative to repo root, forward slashes)
+# Protocol:
+# 1. Run with SDD_PHASE=RED to author failing tests mapped 1-to-1 to FR-xxx / HC-xx.
+# 2. Verify RED test fails as expected, then append its relative path below.
+# 3. Return to SDD_PHASE=CODE -> PreToolUse hook blocks any edits to listed files (exit 2).
+# 4. Clear slice paths only after Judge approval & merge.
+
+# BE-REQ-101 (Gate 5, RED verified 2026-11-27)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be101ApiFactory.cs
+
+# BE-REQ-101 Fix vòng 1 (Codex Auditor), RED verified 2026-11-27
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be101AuditFixTests.cs
+
+# BE-REQ-101 Fix vòng 2 (Codex Auditor), RED verified 2026-11-27
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be101AuditFixR2Tests.cs
+
+# BE-REQ-005 AI policy, Human BD-02 approved; RED 11 cases, 2 fail (2026-11-28)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/Security/MissionAccessPolicyTests.cs
+# BE-REQ-005 list/detail parity RED: 5 cases, 1 fail (2026-11-28)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/Security/AnomalyVisibilityParityTests.cs
+# BE-REQ-005 approved obsolete role and fixture corrections; full-suite RED 88 cases, 2 fail (2026-11-29)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/AiRbacAuthorizationAuditTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/AiBottomUpModularIntegrationTests.cs
+# BE-REQ-005 Slice A Gate 5 PostgreSQL + API/JWT (AC-AI01..10); RED vs HEAD policy 4/5 fail, GREEN 5/5 (2026-11-29)
+Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/AiPostgresApiFixture.cs
+Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/AiAccessAcceptanceTests.cs
+# BE-REQ-005 Ops/SignalR batch (FR-001/002/009/010); mutation RED 2/5 fail (child-region + analyst telemetry), GREEN 5/5 (2026-11-29)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be005OpsAccessTests.cs
+# BE-REQ-005 report scope + standalone ticket guard (FR-005/FR-015); RED: standalone approval hit NRE / would create ticket, GREEN 2/2 (2026-11-29)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be005ReportScopeTests.cs
+# 2026-11-29: Human Owner duyệt mở GET /ai-analysis/{id} cho Technician; đổi hẹp 1 assertion trong AiRbacAuthorizationAuditTests.cs (file vẫn khóa)
+# 2026-11-29: Human Owner duyệt gỡ cảnh báo legacy bước 1 (FR-013); đổi hẹp các assertion EmergencyAlert/CreatedAlerts trong AiBottomUpModularIntegrationTests.cs (file vẫn khóa)
+# BE-REQ-005 FR-007/008/011/013/014 (2026-11-29): GPS check-in 49/51m, start from Ready only, reject reason, lead technician ticket, before/after proofs, rework reason, AI retry only after Failed
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be005MissionFlowTests.cs
+# FR-015 notification (2026-11-29): accept/check-in báo Manager 1 lần, phiếu tự sinh báo Technician + Manager, tiến độ phiếu 2 chiều
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/NotificationRecipientsTests.cs
+# Spec §5.6 nhắc hạn (2026-11-29): quá hạn check-in, nhắc duyệt defect khẩn, nhắc hạn/quá hạn phiếu, mỗi mốc một lần (mutation bỏ cờ *NotifiedAt → 3/3 fail)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/DeadlineReminderJobTests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Infrastructure/OutboxDispatcherRoutingTests.cs
+# Kết quả AI chỉ báo Analyst được giao có vùng (2026-11-29; mutation bỏ luật vùng → fail)
+Services/NotificationService/UavPms.NotificationService.Tests/Features/Notifications/AiResultNotifierTests.cs
+# Mô tả phiếu tự sinh chỉ là tên lỗi (2026-11-29)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MaintenanceTicketDescriptionTests.cs
+# UC-MF03-04 / BR-048 tiến độ từng cột (2026-11-30; RED fail trên code cũ)
+# 2026-11-30: Human Owner chốt bỏ thẩm định ảnh không lỗi (thay BR-066 cũ); gỡ ZeroDefectMediaReviewTests.cs, thay bằng NoDefectMediaNotReviewedTests.cs (RED 3/3 fail trên code cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/NoDefectMediaNotReviewedTests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/TargetInspectionProgressTests.cs
+# 2026-11-30: Human Owner duyệt đổi hẹp 1 assertion ASSIGNMENT_ACCEPTED trong NotificationRecipientsTests.cs theo BR-039 (đủ 3 vai trò → số người bắt buộc − 1 lần; file vẫn khóa)
+# SRS BR-039 / MSG-201 tạo nhiệm vụ phải đủ 3 vai trò bắt buộc (2026-11-30; RED 4/5 fail trên code cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MissionRosterRolesTests.cs
+# F3: lượt AI kẹt Queued/Processing quá ngưỡng → Failed (AI_TIMEOUT) và báo người upload (2026-11-30; RED 1/3 fail trên stub, 2 ca phủ định)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/AiRunTimeoutJobTests.cs
+# F1: chỉ Technician được giao / Admin bắt đầu sửa và gửi nghiệm thu, Manager không làm thay (2026-11-30; RED 2/5 fail trên code cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/TicketWorkByTechnicianTests.cs
+# FR-014: ảnh khuyết tật gốc tính là ảnh trước sửa chữa (FE chỉ tải ảnh sau) (2026-11-30; RED 1/3 fail trên code cũ, 2 ca giữ luật cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/DefectImageAsBeforeProofTests.cs
+# Nhiệm vụ quá giờ kết thúc chỉ cảnh báo Manager tạo nhiệm vụ một lần (2026-11-30; RED 6/9 fail trên code cũ, 3 ca phủ định)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MissionOverdueReminderTests.cs
+# Bỏ standalone: upload AI bắt buộc missionId (2026-11-30; RED 2/2 fail trên code cũ)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/UploadRequiresMissionTests.cs
+# P0-1 import cột với DbContext bật retry, đếm dòng bỏ qua, mã trùng ngoài vùng Manager (2026-12-01; RED 3/3 fail trên code cũ: execution strategy từ chối transaction thủ công + vi phạm unique TowerCode)
+# Q2b (BE-REQ-201, 2026-12-06): Human Owner duyệt cập nhật có kiểm soát TowerImportTests.cs (PoleType->TowerType, unique theo (TransmissionLineId, TowerCode))
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/TowerImportTests.cs
+# P1-5 / FR-012: /missions/{id}/media không tự điền cột đầu tiên và giờ hiện tại, để handler đọc EXIF + gắn cột gần nhất (2026-12-01; RED: capturedAt bắt buộc, controller tự chọn cột)
+# P0-2 / BRL-09: phiếu tự sinh luôn Open, chưa có Technician, Manager giao thủ công (Human Owner chốt 2026-12-01; RED 1/1 fail: phiếu Assigned cho Technician của nhiệm vụ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/AutoTicketManualAssignmentTests.cs
+# P1-3: tiến độ phiếu bảo trì đẩy chuông (NotificationPushEvent) cho bên kia + MaintenanceTicketRealtimeEvent qua outbox; hub nhóm maintenance_{id} chỉ bên liên quan / SystemAdmin, nhóm danh sách chỉ SystemAdmin (2026-12-01; RED: Ops 3/3 fail, Notification không biên dịch)
+Services/NotificationService/UavPms.NotificationService.Tests/Features/Notifications/MaintenanceTicketRealtimeTests.cs
+# P1-4 (Human Owner duyệt vùng Auth 2026-12-01): JWT ký theo Auth:AccessTokenExpiryMinutes, login/otp-send trả otpExpiresInSeconds/otpExpiresAt/resendCooldownSeconds, IdentityService đọc setting không qua cache RAM (RED: không biên dịch)
+Services/IdentityService/UavPms.IdentityService.Tests/Features/Auth/AuthSettingsFromSystemSettingsTests.cs
+# P1-4: InspectionEvaluationService chấm theo ngưỡng Ai:* gửi kèm request, ngưỡng thiếu/ngoài khoảng thì dùng cấu hình tĩnh (2026-12-01; RED 1/2 fail trên code cũ)
+Services/InspectionEvaluationService/UavPms.InspectionEvaluationService.Tests/DynamicThresholdTests.cs
+# P1-4: màn System Settings ẩn khóa đã seed nhưng chưa có nơi dùng (2026-12-01; RED 1/1 fail trên code cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Infrastructure/UnusedSettingKeysHiddenTests.cs
+# 2026-12-01: Human Owner duyệt (BRL-09 + sửa fixture): đổi hẹp ca phiếu tự sinh trong Be005WorkflowRulesTests, MaintenanceNotificationRecipientsTests, ReviewTicketNotificationTests sang phiếu Open / chỉ báo Manager; xóa LeadTechnicianActiveAccountTests (F4 không còn áp dụng); thêm Headers cho FormFile trong MissionMediaExifFallbackTests
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/Be005WorkflowRulesTests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MaintenanceNotificationRecipientsTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/ReviewTicketNotificationTests.cs
+# P1-4: AIInspectionService gửi ngưỡng Ai:* từ SystemSettings kèm request gRPC và đọc setting không qua cache RAM (2026-12-01; RED 2/2 fail trên code cũ)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/AiSettingsFromSystemSettingsTests.cs
+# BRL-09: thông báo phiếu tự sinh cho Manager đẩy chuông ngay (NotificationPushEvent) ở cả Ops và AI (2026-12-01; RED 2/2 fail trên code cũ)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/AutoTicketManagerBellTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/AutoTicketManagerBellTests.cs
+# Không viết cứng giá trị đã/nên có trong SystemSettings (Human Owner 2026-12-01): ngưỡng gió MF01 từ Assessment:MaxWindMetersPerSecond, gia hạn thiết bị tin cậy theo Auth:DeviceTrustDays (RED: không biên dịch / 30 ngày cứng)
+Services/OperationsService/UavPms.OperationsService.Tests/Infrastructure/WeatherWindLimitFromSettingsTests.cs
+Services/IdentityService/UavPms.IdentityService.Tests/Features/Auth/TrustedDeviceDaysFromSettingsTests.cs
+# 2026-12-02: Human Owner duyệt bỏ OCR (xóa OverlayGpsTowerMatchingTests) và bỏ towerId khỏi API upload (BE tự gắn cột theo GPS): sửa hẹp MissionMediaExifFallbackTests
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Inspections/MissionMediaExifFallbackTests.cs
+# 2026-12-02 bug FE: MissionDto trả preMissionAssessmentId + mã PMA-XXXXXXXX (RED: thiếu property)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MissionAssessmentLinkTests.cs
+# 2026-12-02 GPS theo frame video từ phụ đề DJI (Human Owner chốt): Ops lưu lộ trình GPS khi upload, AI gắn cột gần nhất theo FrameTimeSeconds (RED: NotImplementedException)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Inspections/VideoSubtitleGpsTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/VideoFrameTowerMatchingTests.cs
+# 2026-12-02 luật vận hành từ SystemSettings (Human Owner): thông số bay MF01, dung lượng upload (kẹp trần máy chủ), GET /system-settings/public chỉ key không nhạy cảm (RED: tham số chưa dùng / endpoint rỗng)
+# 2026-12-02: Human Owner duyệt sửa 1 assert (file giả bị rule chữ ký chặn): kiểm "không có lỗi MB limit" thay cho IsValid
+# 2026-12-02 rà RBAC (Human Owner chốt): settings chỉ Admin, xóa vùng chỉ Admin, Technician không xem báo cáo, bỏ Manager ở accept/postpone/start/confirm (RED: attribute cũ)
+# 2026-12-02 bug: lỗi AI trên ảnh lấy vị trí chụp của ảnh (InspectionMedia.CaptureLocation) khi worker không gửi gps (RED: Location null)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/ImageDefectLocationTests.cs
+# 2026-12-02: Human Owner duyệt bỏ ca GET /system-settings/public khỏi OperationalRulesFromSettingsTests (settings chỉ SystemAdmin)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/SystemSettings/OperationalRulesFromSettingsTests.cs
+# 2026-12-02: Human Owner chốt thêm Manager không tạo vùng: đổi ca Create vùng = chỉ SystemAdmin trong RbacTighteningTests
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Workflows/RbacTighteningTests.cs
+# 2026-12-02 bug: EXIF GPS của ảnh thắng latitude/longitude FE gửi; tọa độ FE chỉ dùng khi ảnh không có EXIF GPS (RED: FE thắng)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Inspections/ExifGpsPriorityTests.cs
+# 2026-12-02 RBAC realtime (Human Owner chốt #31/#38): mission_{id} cho mọi thành viên được giao; hồ sơ đánh giá theo vùng, assessments chỉ Admin, bỏ role:Manager (RED: luật cũ)
+Services/NotificationService/UavPms.NotificationService.Tests/Features/Notifications/RealtimeScopeTests.cs
+# 2026-12-03 Human Owner: NotificationService gửi email qua Brevo, gỡ hẳn SendGrid (RED: thiếu BrevoOptions / constructor HttpClient)
+# 2026-12-03: Human Owner duyệt đổi tiêu đề test Brevo sang ASCII (JSON mã hóa tiếng Việt thành \u....)
+Services/NotificationService/UavPms.NotificationService.Tests/Features/Email/EmailServiceTests.cs
+# 2026-12-03 Human Owner: giao / tạo phiếu bảo trì chỉ cho Technician Active và có vùng của phiếu (RED: chỉ kiểm role)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/TicketTechnicianEligibilityTests.cs
+# 2026-12-03: Human Owner duyệt thêm vùng cho Technician trong SeedAsync của TicketRealtimeProgressTests (luật giao phiếu theo vùng)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/TicketRealtimeProgressTests.cs
+# 2026-12-03 Human Owner: danh sách chọn Technician lọc theo vùng (Manager: vùng mình; ?ticketId: vùng phiếu) (RED: trả mọi Technician)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/TechnicianPickerScopeTests.cs
+# 2026-12-03 Rà P1: chặn xóa mềm Cột/Vùng/Drone khi còn nhiệm vụ chưa kết thúc, mã RESOURCE_IN_ACTIVE_MISSION (409) (RED: stub NotImplemented, Drone xóa được)
+# Q2b (BE-REQ-201, 2026-12-06): Human Owner duyệt phạm vi cập nhật có kiểm soát DeleteInUseGuardTests.cs (giữ nguyên toàn bộ assertion 409 RESOURCE_IN_ACTIVE_MISSION)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/MasterData/DeleteInUseGuardTests.cs
+# 2026-12-03 Human Owner: chặn upload media trước khi bay (Confirmed/Ready/Postponed), vẫn cho InProgress/Suspended/Completed (RED: 3 ca trước bay lọt)
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Inspections/UploadMissionStateTests.cs
+# 2026-12-03 Human Owner: video không có phụ đề GPS (DJI Osmo in tọa độ lên hình) → OCR ảnh frame của lỗi để lấy vị trí + gắn cột gần nhất (RED: parser NotImplemented, handler chưa OCR)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/VideoOverlayGpsOcrTests.cs
+# BE-REQ-201 RED (2026-12-06): Integration 20/20 FAIL (endpoint /api/v1/lines* & /spans* trả 404, TowerDto thiếu transmissionLineId); Unit 10/10 FAIL (NotImplementedException ở LinearSpanTopology stub, thiếu TowerType/ConflictErrorCodes/GeographicAccessFilter/TransmissionLine/Span/Ocelot routes)
+# 2026-12-06 Human Owner duyệt sửa hẹp HC01 trong Be201TowerSpanGate5Tests.cs: loại thư mục/project *Tests* khỏi phạm vi quét static C-01 (giữ nguyên danh sách domain bản đồ cấm và mọi assertion; file vẫn khóa)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be201TowerSpanGate5Tests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Towers/Be201TopologyUnitTests.cs

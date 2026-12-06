@@ -16,6 +16,11 @@ public class InspectionSchedule : BaseEntity
 
 public class MissionAssignment : BaseEntity
 {
+    /// <summary>Giá trị AssignmentRole lưu trong DB (MF02 chọn đích danh 3 role).</summary>
+    public const string InspectorRole = "INSPECTOR";
+    public const string AnalystRole = "ANALYST";
+    public const string TechnicianRole = "TECHNICIAN";
+
     public Guid MissionId { get; set; }
     public Guid UserId { get; set; }
     public string AssignmentRole { get; set; } = string.Empty;
@@ -31,6 +36,23 @@ public class MissionAssignment : BaseEntity
     public virtual Mission? Mission { get; set; }
     public virtual User? User { get; set; }
     public virtual User? AssignedBy { get; set; }
+
+    public bool HasRole(string role) => string.Equals(AssignmentRole, role, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>BR-039: ba vai trò hiện trường của một nhiệm vụ.</summary>
+    public static readonly IReadOnlyList<string> FieldRoles = new[] { InspectorRole, AnalystRole, TechnicianRole };
+
+    public static bool IsFieldRole(string? role) => FieldRoles.Contains(role?.Trim(), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// BR-039: mỗi vai trò cần ít nhất một người bắt buộc (người không bắt buộc không cần Accept nên không tính).
+    /// Trả vai trò đầu tiên còn thiếu, hoặc null khi đã đủ.
+    /// </summary>
+    public static string? FirstMissingRequiredRole(IEnumerable<(string Role, bool IsRequired)> members)
+    {
+        var requiredRoles = members.Where(m => m.IsRequired).Select(m => m.Role?.Trim()).ToList();
+        return FieldRoles.FirstOrDefault(role => !requiredRoles.Contains(role, StringComparer.OrdinalIgnoreCase));
+    }
 }
 
 public sealed class ResourceBooking : BaseEntity

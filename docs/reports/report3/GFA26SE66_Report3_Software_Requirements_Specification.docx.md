@@ -403,7 +403,7 @@ Table 5 lists the functions that run without a user screen: background jobs, mes
 | :---: | :---: | :---: | :---: | :---: |
 | NS-01 | MF01 | Assessment Expiry Job | Background service of the Operations Service that runs every 2 minutes and sets Ready assessments whose validity has passed to Expired; the same expiry rule is also applied when an assessment is read, evaluated or used (BR-028). | UC-MF01-02 |
 | NS-02 | MF02 | Mission Confirmation Overdue Job | Hangfire recurring job (every minute) that finds Pending Acceptance missions whose confirmation deadline has passed, notifies the manager (MISSION\_CONFIRMATION\_OVERDUE), writes an OVERDUE communication log and sends a real-time event (BR-040). | UC-MF02-08 |
-| NS-03 | CF | Notification Dispatcher | RabbitMQ consumers that turn integration events (mission created, defect detected, notification push, AI status changed) into in-app notifications, and the Hangfire job push-notifications-sync (every minute) that e-mails unsent notifications through SendGrid and marks them pushed (BR-052). | UC-CF-05 |
+| NS-03 | CF | Notification Dispatcher | RabbitMQ consumers that turn integration events (mission created, defect detected, notification push, AI status changed) into in-app notifications, and the Hangfire job push-notifications-sync (every minute) that e-mails unsent notifications through Brevo and marks them pushed (BR-052). | UC-CF-05 |
 | NS-04 | CF | Outbox Dispatcher | Publishes integration events written to the OutboxMessages table (for example media uploaded, mission created from assessment) to the RabbitMQ topic exchange every 2 seconds. | UC-MF02-04, UC-MF04-01 |
 | NS-06 | MF04 | AI Request Publisher | Consumes the media-uploaded event, creates an analysis request and publishes it to the server, image or video request queue (BR-059). | UC-MF04-02 |
 | NS-07 | MF04 | AI Result Consumer | Consumes AI results, validates them, evaluates each detection through NS-09, stores detections, retries transient errors and moves failed messages to the dead-letter queue (BR-060 – BR-064). | UC-MF04-02 |
@@ -756,6 +756,7 @@ The Create and Assign Inspection Mission module (MF02) translates approved, unex
     - Manager enters the mission Title, Objective, and optional Instructions.
     - Manager verifies or adjusts the Priority. If Emergency is selected, the manager provides the operational justification.
     - Manager selects crew members from the eligible candidates, assigning roles (Inspector, Analyst, Technician) and marking mandatory participants.
+    - On submission, the backend checks that the mandatory crew meets the MF01 headcount for each role and that each person's current account roles include the assigned role.
     - Manager selects the primary UAV airframe from the list of available, healthy aircraft.
     - (Optional) Manager clicks "Check Resource Conflicts"; system validates that candidates have not been booked by a concurrent process.
     - Manager clicks "Dispatch Mission". System executes validation, persists Mission, MissionTarget, MissionAssignment, and ResourceBooking entities, transitions assessment status to Completed, and publishes MissionCreatedFromAssessment to RabbitMQ.
@@ -765,6 +766,7 @@ The Create and Assign Inspection Mission module (MF02) translates approved, unex
     - E1 (Assessment Expired or Already Consumed): If the assessment is expired or has already spawned a mission, the system rejects creation with ASSESSMENT\_EXPIRED\_OR\_NOT\_READY (MSG-201).
     - E2 (Resource Booking Conflict): If any assigned personnel or UAV has become reserved during the planning process, transaction rolls back with RESOURCE\_BOOKING\_CONFLICT (MSG-202).
     - E3 (Missing Mandatory Resource): If no Inspector or no UAV is selected, submission is blocked with PERSONNEL\_ASSIGNMENT\_REQUIRED or DRONE\_ASSIGNMENT\_REQUIRED (MSG-209).
+    - E3a (Insufficient Mandatory Crew): If a role has fewer mandatory members than the MF01 assessment requires, the backend rejects creation with MISSING\_REQUIRED\_ROLE.
     - E4 (Emergency Reason Missing): If priority is Emergency but emergencyReason is missing or <10 characters, system halts with EMERGENCY\_REASON\_REQUIRED.
 
 ##### 3.3.2 Assign Personnel to Mission (UC-MF02-02) 
@@ -867,7 +869,7 @@ The Create and Assign Inspection Mission module (MF02) translates approved, unex
 - **Function trigger:**
     - System Trigger: Invoked synchronously during the completion of the Create Mission workflow (UC-MF02-01).
 - **Function description:**
-    - Actors / Roles: Primary: System Orchestrator / Operations Service. Secondary: Notification Provider (SendGrid / Brevo).
+    - Actors / Roles: Primary: System Orchestrator / Operations Service. Secondary: Notification Provider (Brevo / Brevo).
     - Purpose: Formally transition a newly created mission from specification into operational scheduling: lock calendar resource bookings, transition status to Pending Acceptance, generate multi-channel dispatch notices (in-app SignalR, push, email), and activate assignment response tracking with countdown timers.
     - Interface: Non-screen backend orchestration flow triggered by "Dispatch Mission" action on SCR-11.
     - Data Processing: Verifies integrity of mission targets and crew assignments; sets mission status to PendingAcceptance; sets each assignment status to Pending; commits ResourceBooking records; creates Notification records for all assigned crew; publishes MissionDispatched integration event via Outbox pattern.
@@ -1444,7 +1446,7 @@ The AI Inspection and Defect Detection module (MF04) constitutes the automated v
 | notes | String (1000) | Textarea | Mandatory if reviewStatus == Rejected; optional if Approved (BR-065). |
 
 - Business Rules Applied:
-    - BR-054 / BR-055: A confirmed defect automatically generates a maintenance ticket with priority and due date matching defect severity, assigned to the mission technician.
+    - BR-054 / BR-055: A confirmed defect automatically generates a maintenance ticket with priority and due date matching defect severity. The ticket is always created as Open with no Technician; the Manager or SystemAdmin assigns a Technician manually (BRL-09).
     - BR-065: Rejecting or correcting a detection strictly requires documented technical justification; the original AI model prediction is immutably preserved.
     - BR-066: Only an authenticated Analyst may sign off on defect review outcomes; re-reviewing an existing decision is audited.
     - BR-068: High or Critical defects trigger automated email alerts to the regional Mission Manager.

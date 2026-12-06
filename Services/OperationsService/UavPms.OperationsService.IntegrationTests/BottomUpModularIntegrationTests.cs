@@ -12,7 +12,6 @@ using Moq;
 using NetTopologySuite.Geometries;
 using UavPms.OperationsService.Application.Common.Exceptions;
 using UavPms.OperationsService.Application.Common.Options;
-using UavPms.OperationsService.Application.Features.Alerts.DTOs;
 using UavPms.OperationsService.Application.Features.Assessments.DTOs;
 using UavPms.OperationsService.Application.Features.FlightControllers.DTOs;
 using UavPms.OperationsService.Application.Features.Gis.Infrastructure;
@@ -205,8 +204,7 @@ public class BottomUpModularIntegrationTests
                 {
                     new("BATTERY_HEALTH", "Power", 92m, Passed: true, Critical: true, Severity: "High"),
                     new("RF_LINK_QUALITY", "Comms", 88m, Passed: true, Critical: true, Severity: "High")
-                },
-                PreMissionAssessmentId: assessmentId), CancellationToken.None);
+                }), CancellationToken.None);
 
             inspection.Status.Should().Be(DroneTechnicalInspectionStatus.Passed);
             inspection.Health.Should().Be(TechnicalHealth.Healthy);
@@ -276,7 +274,7 @@ public class BottomUpModularIntegrationTests
         var managerId = await scope.SeedUserAsync(tag, UserRoles.Manager, regionId);
         var inspectorId = await scope.SeedUserAsync(tag, UserRoles.Inspector, regionId);
         var analystId = await scope.SeedUserAsync(tag, UserRoles.Analyst, regionId);
-        await scope.SeedUserAsync(tag, UserRoles.Technician, regionId);
+        var technicianId = await scope.SeedUserAsync(tag, UserRoles.Technician, regionId);
 
         // 1. Create Ready Assessment
         var plannedStart = DateTime.UtcNow.AddHours(1);
@@ -304,7 +302,8 @@ public class BottomUpModularIntegrationTests
                     new List<MissionPersonnelAssignmentRequest>
                     {
                         new(inspectorId, "INSPECTOR", true),
-                        new(analystId, "ANALYST", true)
+                        new(analystId, "ANALYST", true),
+                        new(technicianId, "TECHNICIAN", true)
                     },
                     new List<Guid> { droneId }),
                 CancellationToken.None);
@@ -321,13 +320,18 @@ public class BottomUpModularIntegrationTests
             var activeBookings = await db.ResourceBookings
                 .Where(b => b.MissionId == missionId && b.Status == ResourceBookingStatus.Active)
                 .ToListAsync();
-            activeBookings.Should().HaveCount(3); // Inspector, Analyst, Drone
+            activeBookings.Should().HaveCount(4); // Inspector, Analyst, Technician, Drone (BR-039)
         }
 
-        // 3. Inspector accepts -> still PendingAcceptance because Analyst is also required
+        // 3. Inspector and Technician accept -> still PendingAcceptance because Analyst is also required
         await using (var db = scope.CreateContext(UserContext(inspectorId, UserRoles.Inspector)))
         {
             var lifecycle = new MissionLifecycleService(db, UserContext(inspectorId, UserRoles.Inspector));
+            await lifecycle.AcceptAssignmentAsync(missionId, CancellationToken.None);
+        }
+        await using (var db = scope.CreateContext(UserContext(technicianId, UserRoles.Technician)))
+        {
+            var lifecycle = new MissionLifecycleService(db, UserContext(technicianId, UserRoles.Technician));
             await lifecycle.AcceptAssignmentAsync(missionId, CancellationToken.None);
         }
 
@@ -455,12 +459,14 @@ public class BottomUpModularIntegrationTests
 
         // 3. Ingest periodic MQTT telemetry frames while mission is InProgress
         var liveState = new InMemoryDroneLiveStateService();
+        var telemetryStore = new TelemetryRamStore();
         await using (var db = scope.CreateContext(UserContext(inspectorId, UserRoles.Inspector)))
         {
             var telemetryService = new DroneTelemetryService(
                 db,
                 UserContext(inspectorId, UserRoles.Inspector),
                 liveState,
+                telemetryStore,
                 Options.Create(new MqttOptions()),
                 NullLogger<DroneTelemetryService>.Instance);
 
@@ -496,7 +502,7 @@ public class BottomUpModularIntegrationTests
         // 4. Complete Mission -> InProgress -> Completed, UAV -> Idle, Booking -> Released, MissionFlightLog auto-created
         await using (var db = scope.CreateContext(UserContext(inspectorId, UserRoles.Inspector)))
         {
-            var lifecycle = new MissionLifecycleService(db, UserContext(inspectorId, UserRoles.Inspector));
+            var lifecycle = new MissionLifecycleService(db, UserContext(inspectorId, UserRoles.Inspector), notifier: null, telemetryStore: telemetryStore);
             await lifecycle.CompleteAsync(missionId, CancellationToken.None);
         }
 
@@ -520,10 +526,10 @@ public class BottomUpModularIntegrationTests
     }
 
     // =========================================================================================================
-    // LEVEL 4 (MF03 -> MF04): AI Detection Review + EmergencyAlertService + MaintenanceTicketService + SLA Settings
+    // LEVEL 4 (MF03 -> MF04): AI Detection Review + MaintenanceTicketService + SLA Settings (không sinh EmergencyAlert)
     // =========================================================================================================
     [Fact]
-    public async Task Level4_Mf03ToMf04_ConfirmEmergencyAnomaly_ShouldCreateOpenAlertAndSlaTicket_AndCloseResolvesAnomaly()
+    public async Task Level4_Mf03ToMf04_ConfirmEmergencyAnomaly_ShouldCreateSlaTicketWithoutLegacyAlert_AndCloseResolvesAnomaly()
     {
         await using var scope = new TestDatabaseScope(_pg);
         var tag = Mf01Seed.Tag();
@@ -621,8 +627,8 @@ public class BottomUpModularIntegrationTests
             anomalyId = anomaly.Id;
         }
 
-        // 1. Assigned Analyst confirms the emergency anomaly -> creates Open EmergencyAlert + Open MaintenanceTicket with 2-day SLA
-        Guid ticketId, alertId;
+        // 1. Assigned Analyst confirms the emergency anomaly -> Open MaintenanceTicket with 2-day SLA (no legacy EmergencyAlert, FR-013)
+        Guid ticketId;
         await using (var db = scope.CreateContext(UserContext(analystId, UserRoles.Analyst)))
         {
             var lifecycle = new MissionLifecycleService(db, UserContext(analystId, UserRoles.Analyst));
@@ -637,13 +643,12 @@ public class BottomUpModularIntegrationTests
 
             reviewResult.Status.Should().Be("Confirmed");
             Guid.TryParse(reviewResult.MaintenanceTaskId, out ticketId).Should().BeTrue();
-            Guid.TryParse(reviewResult.EmergencyAlertId, out alertId).Should().BeTrue();
+            reviewResult.EmergencyAlertId.Should().BeNull();
         }
 
         await using (var db = scope.CreateContext())
         {
-            var alert = await db.EmergencyAlerts.SingleAsync(a => a.Id == alertId);
-            alert.Status.Should().Be("Open");
+            (await db.EmergencyAlerts.AnyAsync(a => a.AnomalyId == anomalyId)).Should().BeFalse();
 
             var ticket = await db.MaintenanceTickets.SingleAsync(t => t.Id == ticketId);
             ticket.Status.Should().Be(TicketStatus.Open);
@@ -651,17 +656,9 @@ public class BottomUpModularIntegrationTests
             ticket.DueDate.Should().BeCloseTo(DateTime.UtcNow.AddDays(2), TimeSpan.FromMinutes(2));
         }
 
-        // 2. Manager reviews EmergencyAlert (Open -> Acknowledged) and assigns MaintenanceTicket to Technician (Open -> Assigned)
+        // 2. Manager assigns MaintenanceTicket to Technician (Open -> Assigned)
         await using (var db = scope.CreateContext(UserContext(managerId, UserRoles.Manager)))
         {
-            var alertService = new EmergencyAlertService(db, Mock.Of<IEventPublisher>(), NullLogger<EmergencyAlertService>.Instance);
-            var reviewed = await alertService.ReviewAlertAsync(
-                alertId,
-                managerId,
-                new ReviewEmergencyAlertRequest { Status = "Acknowledged", Notes = "Dispatched technician immediately" },
-                CancellationToken.None);
-            reviewed.Should().BeTrue();
-
             var ticketService = new MaintenanceTicketService(db, UserContext(managerId, UserRoles.Manager));
             var assignedDto = await ticketService.AssignTechnicianAsync(
                 ticketId,
@@ -684,6 +681,16 @@ public class BottomUpModularIntegrationTests
                 FileUrl = $"uav-media/proof-{tag}.jpg",
                 TechnicianNotes = "Replaced damaged insulator"
             });
+            // FR-014: gửi nghiệm thu cần đủ ảnh trước và sau khi sửa.
+            db.MaintenanceProofs.Add(new MaintenanceProof
+            {
+                Id = Guid.NewGuid(),
+                TicketId = ticketId,
+                UploadedBy = technicianId,
+                ProofType = MaintenanceProof.ProofTypeBefore,
+                FileUrl = $"uav-media/before-{tag}.jpg",
+                TechnicianNotes = "Damaged insulator before repair"
+            });
             await db.SaveChangesAsync();
 
             (await ticketService.UpdateTicketStatusAsync(ticketId, "PendingVerification")).Status.Should().Be("PendingVerification");
@@ -701,81 +708,6 @@ public class BottomUpModularIntegrationTests
         {
             var resolvedAnomaly = await db.DetectedAnomalies.SingleAsync(a => a.Id == anomalyId);
             resolvedAnomaly.ValidationStatus.Should().Be("Resolved");
-
-            var closedAlert = await db.EmergencyAlerts.SingleAsync(a => a.Id == alertId);
-            closedAlert.Status.Should().Be("Acknowledged");
-        }
-    }
-
-    // =========================================================================================================
-    // LEVEL 5 (MF01): InspectionScheduleService + SystemSettings + PreMissionAssessmentService
-    // =========================================================================================================
-    [Fact]
-    public async Task Level5_Mf01_InspectionScheduleAndSystemSettings_ShouldTriggerAssessmentWithRegionTowersAndConfiguredWindow()
-    {
-        await using var scope = new TestDatabaseScope(_pg);
-        var tag = Mf01Seed.Tag();
-
-        Guid regionId, tower1Id, tower2Id;
-        await using (var db = scope.CreateContext())
-        {
-            var region = new Region { Id = Guid.NewGuid(), Code = $"R-{tag}", Name = $"Region {tag}", Type = "Province" };
-            var t1 = new Tower { Id = Guid.NewGuid(), RegionId = region.Id, TowerCode = $"T-{tag}-1", Geom = new Point(105.85, 21.03) { SRID = 4326 } };
-            var t2 = new Tower { Id = Guid.NewGuid(), RegionId = region.Id, TowerCode = $"T-{tag}-2", Geom = new Point(105.86, 21.04) { SRID = 4326 } };
-            regionId = region.Id;
-            tower1Id = t1.Id;
-            tower2Id = t2.Id;
-            db.AddRange(region, t1, t2);
-            await db.SaveChangesAsync();
-        }
-
-        var managerId = await scope.SeedUserAsync(tag, UserRoles.Manager, regionId);
-
-        // 1. Configure SystemSettings: Schedule:DefaultPlannedDurationHours = 6, Assessment:ValidityHours = 120
-        await using (var db = scope.CreateContext(UserContext(managerId, UserRoles.Manager)))
-        {
-            var settingService = new SystemSettingService(db, NullLogger<SystemSettingService>.Instance);
-            await settingService.UpdateAsync(SettingKeys.ScheduleDefaultPlannedDurationHours, "6");
-            await settingService.UpdateAsync(SettingKeys.AssessmentValidityHours, "120");
-        }
-
-        // 2. Manager creates an InspectionSchedule and triggers it -> Auto-creates PreMissionAssessment for all region towers
-        Guid scheduleId, assessmentId;
-        await using (var db = scope.CreateContext(UserContext(managerId, UserRoles.Manager)))
-        {
-            var userCtx = UserContext(managerId, UserRoles.Manager);
-            var scheduleService = new InspectionScheduleService(db, userCtx, new GeographicAccessFilter(db, userCtx));
-
-            var schedule = await scheduleService.CreateAsync(
-                regionId,
-                $"Weekly Schedule {tag}",
-                "FREQ=WEEKLY;BYDAY=MO,FR",
-                new TimeOnly(7, 30),
-                isActive: true,
-                CancellationToken.None);
-
-            scheduleId = schedule.Id;
-            var triggerResult = await scheduleService.TriggerAsync(scheduleId, CancellationToken.None);
-            triggerResult.TowerCount.Should().Be(2);
-            assessmentId = triggerResult.AssessmentId;
-        }
-
-        // 3. Verify created PreMissionAssessment honors SystemSettings and includes all region towers
-        await using (var db = scope.CreateContext(UserContext(managerId, UserRoles.Manager)))
-        {
-            var assessmentService = new PreMissionAssessmentService(db, UserContext(managerId, UserRoles.Manager));
-            var assessment = await assessmentService.GetAsync(assessmentId, CancellationToken.None);
-
-            assessment.Should().NotBeNull();
-            assessment!.RegionId.Should().Be(regionId);
-            (assessment.PlannedEnd - assessment.PlannedStart).TotalHours.Should().BeApproximately(6.0, 0.01);
-            assessment.ValidUntil.Should().BeCloseTo(DateTime.UtcNow.AddHours(120), TimeSpan.FromMinutes(2));
-            assessment.Towers.Select(t => t.TowerId).Should().BeEquivalentTo(new[] { tower1Id, tower2Id });
-
-            // Restore defaults for other tests in the shared container
-            var settingService = new SystemSettingService(db, NullLogger<SystemSettingService>.Instance);
-            await settingService.UpdateAsync(SettingKeys.ScheduleDefaultPlannedDurationHours, "4");
-            await settingService.UpdateAsync(SettingKeys.AssessmentValidityHours, "168");
         }
     }
 
@@ -894,7 +826,7 @@ public class BottomUpModularIntegrationTests
         await using var scope = new TestDatabaseScope(_pg);
         var tag = Mf01Seed.Tag();
 
-        Guid regionId, towerId, missionId, activeConfirmedAnomalyId, supersededAnomalyId, rejectedAnomalyId, openAlertId;
+        Guid regionId, towerId, missionId, activeConfirmedAnomalyId, supersededAnomalyId, rejectedAnomalyId;
         await using (var db = scope.CreateContext())
         {
             var region = new Region { Id = Guid.NewGuid(), Code = $"R-{tag}", Name = $"Region {tag}", Type = "Province" };
@@ -1001,26 +933,16 @@ public class BottomUpModularIntegrationTests
                 SupersededById = null,
                 Location = new Point(105.851, 21.031) { SRID = 4326 }
             };
-            var openAlert = new EmergencyAlert
-            {
-                Id = Guid.NewGuid(),
-                AnomalyId = activeAnomaly.Id,
-                Priority = "Critical",
-                Status = "Open"
-            };
-
             db.DetectedAnomalies.AddRange(activeAnomaly, supersededAnomaly, rejectedAnomaly);
-            db.EmergencyAlerts.Add(openAlert);
             await db.SaveChangesAsync();
 
             missionId = mission.Id;
             activeConfirmedAnomalyId = activeAnomaly.Id;
             supersededAnomalyId = supersededAnomaly.Id;
             rejectedAnomalyId = rejectedAnomaly.Id;
-            openAlertId = openAlert.Id;
         }
 
-        // 1. GisRepository.GetInfrastructureAsync filters out superseded anomalies and includes active Open alert
+        // 1. GisRepository.GetInfrastructureAsync filters out superseded anomalies and derives alerts from open emergency anomalies
         await using (var db = scope.CreateContext(UserContext(managerId, UserRoles.Manager)))
         {
             var managerCtx = UserContext(managerId, UserRoles.Manager);
@@ -1030,7 +952,10 @@ public class BottomUpModularIntegrationTests
             gisData.Towers.Should().Contain(t => t.Id == towerId);
             gisData.Anomalies.Select(a => a.Id).Should().Contain(activeConfirmedAnomalyId);
             gisData.Anomalies.Select(a => a.Id).Should().NotContain(supersededAnomalyId);
-            gisData.Alerts.Select(a => a.Id).Should().Contain(openAlertId);
+            // Cảnh báo khẩn suy ra từ sự cố loại khẩn còn mở; sự cố bị từ chối không còn cảnh báo.
+            gisData.Alerts.Select(a => a.AnomalyId).Should().Contain(activeConfirmedAnomalyId);
+            gisData.Alerts.Select(a => a.AnomalyId).Should().NotContain(rejectedAnomalyId);
+            gisData.Alerts.Select(a => a.AnomalyId).Should().NotContain(supersededAnomalyId);
         }
 
         // 2. Report Workflow: Analyst creates Draft report -> Submits for approval (Pending) -> Manager approves (Approved + frozen Snapshot)
@@ -1156,6 +1081,7 @@ public class BottomUpModularIntegrationTests
 
         // 1. Burst-ingest 120 telemetry frames (simulating 10Hz stream over 12 seconds) + 1 expired frame (45 days old)
         var liveState = new InMemoryDroneLiveStateService();
+        var telemetryStore = new TelemetryRamStore();
         var mqttOptions = Options.Create(new MqttOptions
         {
             RetentionDays = 30,
@@ -1169,6 +1095,7 @@ public class BottomUpModularIntegrationTests
                 db,
                 UserContext(inspectorId, UserRoles.Inspector),
                 liveState,
+                telemetryStore,
                 mqttOptions,
                 NullLogger<DroneTelemetryService>.Instance);
 
@@ -1220,13 +1147,14 @@ public class BottomUpModularIntegrationTests
         cachedLive.Battery.Should().Be(89);
         cachedLive.Altitude.Should().BeApproximately(84.5, 0.01);
 
-        // 3. Execute PurgeExpiredTelemetryAsync (RetentionDays = 30) -> deletes the 45-day-old row and keeps all 120 active frames
+        // 3. Execute PurgeExpiredTelemetryAsync (RetentionDays = 30) -> deletes the 45-day-old legacy row; live frames were never stored
         await using (var db = scope.CreateContext(UserContext(inspectorId, UserRoles.Inspector)))
         {
             var telemetryService = new DroneTelemetryService(
                 db,
                 UserContext(inspectorId, UserRoles.Inspector),
                 liveState,
+                telemetryStore,
                 mqttOptions,
                 NullLogger<DroneTelemetryService>.Instance);
 
@@ -1237,8 +1165,8 @@ public class BottomUpModularIntegrationTests
             var deletedCount = await telemetryService.PurgeExpiredTelemetryAsync(CancellationToken.None);
             deletedCount.Should().BeGreaterThanOrEqualTo(1);
 
-            var page = await telemetryService.GetMissionTelemetryAsync(missionId, null, null, 1, 200, CancellationToken.None);
-            page.TotalCount.Should().Be(120);
+            // RAM-only: 120 gói vừa nhận không có dòng nào trong bảng DroneTelemetry; job chỉ dọn dữ liệu legacy.
+            (await db.DroneTelemetry.CountAsync(t => t.MissionId == missionId)).Should().Be(0);
         }
     }
 }

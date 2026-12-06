@@ -99,7 +99,8 @@ public class DronesController : ControllerBase
     }
 
     [HttpPost]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    // BD-06: dữ liệu gốc UAV chỉ SystemAdmin và Manager của vùng; Technician làm BIST/FC.
+    [Authorize(Roles = UserRoles.AdminAndManager)]
     public async Task<ActionResult<UavDetailsDto>> CreateDrone(
         [FromBody] CreateUavRequest request,
         CancellationToken ct)
@@ -109,7 +110,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpPut("{id:guid}")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
     public async Task<ActionResult<UavDetailsDto>> UpdateDrone(
         Guid id,
         [FromBody] UpdateUavRequest request,
@@ -120,14 +121,16 @@ public class DronesController : ControllerBase
     }
 
     [HttpDelete("{id:guid}")]
-    [Authorize(Roles = $"{UserRoles.Manager},{UserRoles.SystemAdmin}")]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
     public async Task<IActionResult> DeleteDrone(Guid id, CancellationToken ct)
     {
         await _uavManagementService.DeleteDroneAsync(id, ct);
         return Ok(new { message = $"Đã xóa Drone {id} thành công.", droneId = id });
     }
 
+    // Analyst không được xem lịch sử BIST/FC; vùng của Drone kiểm tra thêm trong service.
     [HttpGet("{id:guid}/technical-inspections")]
+    [Authorize(Roles = UserRoles.AdminManagerInspectorTechnician)]
     public async Task<IActionResult> GetTechnicalInspections(
         Guid id,
         [FromQuery] int page = 1,
@@ -139,7 +142,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpPost("{id:guid}/basic-technical-check")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    [Authorize(Roles = UserRoles.AdminTechnician)]
     public async Task<ActionResult<DroneTechnicalInspectionSummaryDto>> SubmitBasicTechnicalCheck(
         Guid id,
         [FromBody] BasicTechnicalCheckRequest request,
@@ -150,6 +153,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpGet("eligible")]
+    [Authorize(Roles = UserRoles.AdminManagerInspectorTechnician)]
     public async Task<IActionResult> GetEligibleDrones(
         [FromQuery] Guid assessmentId,
         CancellationToken ct)
@@ -187,7 +191,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpPost("{droneId:guid}/flight-controller")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    [Authorize(Roles = UserRoles.AdminTechnician)]
     public async Task<ActionResult<FlightControllerBindingDto>> PairFlightController(
         Guid droneId,
         [FromBody] PairFlightControllerRequest request,
@@ -198,7 +202,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpDelete("{droneId:guid}/flight-controller")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    [Authorize(Roles = UserRoles.AdminTechnician)]
     public async Task<IActionResult> UnpairFlightController(Guid droneId, CancellationToken ct)
     {
         var result = await _flightControllerService.UnpairFlightControllerAsync(droneId, ct);
@@ -209,6 +213,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpGet("{droneId:guid}/flight-controller")]
+    [Authorize(Roles = UserRoles.AdminManagerInspectorTechnician)]
     public async Task<ActionResult<FlightControllerBindingDto>> GetActiveFlightController(Guid droneId, CancellationToken ct)
     {
         var binding = await _flightControllerService.GetActiveBindingForDroneAsync(droneId, ct);
@@ -219,6 +224,7 @@ public class DronesController : ControllerBase
     }
 
     [HttpGet("{droneId:guid}/flight-controller/history")]
+    [Authorize(Roles = UserRoles.AdminManagerInspectorTechnician)]
     public async Task<IActionResult> GetFlightControllerHistory(Guid droneId, CancellationToken ct)
     {
         var history = await _flightControllerService.GetBindingHistoryForDroneAsync(droneId, ct);

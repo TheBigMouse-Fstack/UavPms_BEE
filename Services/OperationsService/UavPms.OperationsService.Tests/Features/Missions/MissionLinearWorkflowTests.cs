@@ -17,6 +17,8 @@ using UavPms.Shared.Contracts.Constants;
 using UavPms.Shared.Contracts.Events;
 using Xunit;
 
+using UavPms.OperationsService.Tests.Common;
+
 namespace UavPms.OperationsService.Tests.Features.Missions;
 
 public class MissionLinearWorkflowTests
@@ -67,6 +69,7 @@ public class MissionLinearWorkflowTests
             AssignmentRole = UserRoles.Analyst,
             ResponseStatus = MissionAssignmentResponse.Accepted
         });
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -77,6 +80,79 @@ public class MissionLinearWorkflowTests
         // Assert
         result.Should().NotBeNull();
         result.Should().BeEmpty();
+    }
+
+    /// <summary>Mission thuộc một vùng, có Technician được giao và được gán vùng đó (FR-001); trả về id mission và id vùng.</summary>
+    private static async Task<(Guid MissionId, Guid RegionId)> SeedMissionWithTechnicianAsync(ApplicationDbContext db, Guid technicianId)
+    {
+        var regionId = Guid.NewGuid();
+        var mission = new Mission { Id = Guid.NewGuid(), MissionCode = "MS-RBAC", Title = "RBAC", RegionId = regionId, Status = MissionStatus.Confirmed };
+        db.Missions.Add(mission);
+        db.MissionAssignments.Add(new MissionAssignment
+        {
+            Id = Guid.NewGuid(), MissionId = mission.Id, UserId = technicianId,
+            AssignmentRole = "TECHNICIAN", ResponseStatus = MissionAssignmentResponse.Accepted
+        });
+        db.UserGeographicScopes.Add(new UserGeographicScope { Id = Guid.NewGuid(), UserId = technicianId, RegionId = regionId });
+        await db.SaveChangesAsync();
+        return (mission.Id, regionId);
+    }
+
+    [Fact]
+    public async Task GetMissionDetectionsAsync_AssignedTechnicianCanView_UnassignedInspectorInRegionCannot()
+    {
+        // Spec §4: mọi thành viên được giao xem defect của nhiệm vụ; người cùng vùng nhưng không được giao thì không.
+        var technicianId = Guid.NewGuid();
+        var inspectorId = Guid.NewGuid();
+        var technician = CreateUserMock(technicianId, UserRoles.Technician);
+        await using var db = CreateContext(technician.Object);
+        db.Users.AddRange(
+            new User { Id = technicianId, FullName = "Tech", Status = "Active" },
+            new User { Id = inspectorId, FullName = "Inspector", Status = "Active" });
+        var (missionId, regionId) = await SeedMissionWithTechnicianAsync(db, technicianId);
+        db.UserGeographicScopes.Add(new UserGeographicScope { Id = Guid.NewGuid(), UserId = inspectorId, RegionId = regionId });
+        await db.SaveChangesAsync();
+
+        var asTechnician = await new MissionLifecycleService(db, technician.Object)
+            .GetMissionDetectionsAsync(missionId, null, null, null, CancellationToken.None);
+        var asInspector = () => new MissionLifecycleService(db, CreateUserMock(inspectorId, UserRoles.Inspector).Object)
+            .GetMissionDetectionsAsync(missionId, null, null, null, CancellationToken.None);
+
+        asTechnician.Should().BeEmpty();
+        await asInspector.Should().ThrowAsync<ForbiddenException>().WithMessage("MISSION_ACCESS_DENIED");
+    }
+
+    [Theory]
+    [InlineData(UserRoles.SystemAdmin, false, false, true)]
+    [InlineData(UserRoles.Analyst, true, true, true)]    // Analyst được giao + có vùng nhiệm vụ
+    [InlineData(UserRoles.Analyst, true, false, false)]  // BD-02: chỉ có vùng, không được giao
+    [InlineData(UserRoles.Analyst, false, true, false)]  // BD-02: được giao nhưng không có vùng
+    [InlineData(UserRoles.Manager, true, false, false)]  // Manager xem nhưng không duyệt
+    public async Task ReviewDetectionAsync_OnlySystemAdminOrAssignedAnalystWithRegion(string role, bool inRegion, bool assigned, bool allowed)
+    {
+        // FR-002: duyệt defect là SystemAdmin, hoặc Analyst được giao vai trò ANALYST VÀ có vùng của nhiệm vụ.
+        var userId = Guid.NewGuid();
+        var user = CreateUserMock(userId, role);
+        await using var db = CreateContext(user.Object);
+        db.Users.Add(new User { Id = userId, FullName = "Reviewer", Status = "Active" });
+        var (missionId, regionId) = await SeedMissionWithTechnicianAsync(db, Guid.NewGuid());
+        db.UserGeographicScopes.Add(new UserGeographicScope { Id = Guid.NewGuid(), UserId = userId, RegionId = inRegion ? regionId : Guid.NewGuid() });
+        if (assigned)
+            db.MissionAssignments.Add(new MissionAssignment
+            {
+                Id = Guid.NewGuid(), MissionId = missionId, UserId = userId, AssignmentRole = MissionAssignment.AnalystRole,
+                ResponseStatus = MissionAssignmentResponse.Accepted
+            });
+        await db.SaveChangesAsync();
+
+        // Qua bước phân quyền thì gặp NotFound vì detection không tồn tại.
+        var review = () => new MissionLifecycleService(db, user.Object)
+            .ReviewDetectionAsync(missionId, Guid.NewGuid(), new ReviewDetectionRequest("Approved"), CancellationToken.None);
+
+        if (allowed)
+            await review.Should().ThrowAsync<NotFoundException>();
+        else
+            await review.Should().ThrowAsync<ForbiddenException>();
     }
 
     [Fact]
@@ -174,6 +250,7 @@ public class MissionLinearWorkflowTests
             BoundingBox = "{\"x\": 10.0, \"y\": 15.0, \"width\": 20.0, \"height\": 25.0}"
         };
         db.DetectedAnomalies.AddRange(anomaly1, anomaly2);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -277,6 +354,7 @@ public class MissionLinearWorkflowTests
             ValidationStatus = "Pending"
         };
         db.DetectedAnomalies.Add(anomaly);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -303,11 +381,9 @@ public class MissionLinearWorkflowTests
 
         updatedAnomaly.TowerId.Should().Be(tower.Id);
         // Kiểm tra EmergencyAlert và MaintenanceTicket được tự động sinh đồng nhất
-        var alert = await db.EmergencyAlerts.FirstOrDefaultAsync(a => a.AnomalyId == anomaly.Id);
-        alert.Should().NotBeNull();
-        alert!.Status.Should().Be("Open");
-        alert.Priority.Should().Be("Emergency");
-        result.EmergencyAlertId.Should().Be(alert.Id.ToString());
+        // Spec §2 / FR-013: mức khẩn nằm ở phiếu bảo trì, không sinh EmergencyAlert legacy.
+        (await db.EmergencyAlerts.AnyAsync(a => a.AnomalyId == anomaly.Id)).Should().BeFalse();
+        result.EmergencyAlertId.Should().BeNull();
 
         var ticket = await db.MaintenanceTickets.FirstOrDefaultAsync(t => t.AnomalyId == anomaly.Id);
         ticket.Should().NotBeNull();
@@ -385,6 +461,7 @@ public class MissionLinearWorkflowTests
             ValidationStatus = "Pending"
         };
         db.DetectedAnomalies.Add(anomaly);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -473,6 +550,13 @@ public class MissionLinearWorkflowTests
             Description = "Thay thế khẩn cấp bát sứ nứt vỡ chuỗi néo pha B"
         };
         db.MaintenanceTickets.Add(ticket);
+        // Analyst xem việc bảo trì với tư cách thành viên được giao (FR-001), không phải vì đứng tên ManagerId.
+        db.MissionAssignments.Add(new MissionAssignment
+        {
+            Id = Guid.NewGuid(), MissionId = mission.Id, UserId = userId, AssignmentRole = MissionAssignment.AnalystRole,
+            ResponseStatus = MissionAssignmentResponse.Accepted
+        });
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -520,6 +604,7 @@ public class MissionLinearWorkflowTests
             ResponseStatus = MissionAssignmentResponse.Accepted
         });
         db.Missions.Add(mission);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var notifierMock = new Mock<IMissionRealtimeNotifier>();
@@ -611,6 +696,7 @@ public class MissionLinearWorkflowTests
         });
 
         db.Missions.Add(mission);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, user.Object);
@@ -630,6 +716,76 @@ public class MissionLinearWorkflowTests
         pilotItem.UserFullName.Should().Be("Phạm Văn Hùng");
         pilotItem.ResponseStatus.Should().Be("Accepted");
         pilotItem.AssignmentRole.Should().Be("INSPECTOR");
+    }
+
+    [Fact]
+    public async Task AcceptAssignmentAsync_EmitsRealtimeForEachMemberWithoutConfirmingEarly()
+    {
+        var managerId = Guid.NewGuid();
+        var inspectorId = Guid.NewGuid();
+        var analystId = Guid.NewGuid();
+        var technicianId = Guid.NewGuid();
+        var members = new[]
+        {
+            (inspectorId, UserRoles.Inspector, MissionAssignment.InspectorRole),
+            (analystId, UserRoles.Analyst, MissionAssignment.AnalystRole),
+            (technicianId, UserRoles.Technician, MissionAssignment.TechnicianRole)
+        };
+        var currentUser = CreateUserMock(inspectorId, UserRoles.Inspector);
+        await using var db = CreateContext(currentUser.Object);
+        db.Users.Add(new User { Id = managerId, FullName = "Manager", Status = "Active" });
+        var mission = new Mission
+        {
+            MissionCode = "MS-ACCEPT-REALTIME",
+            Title = "Mission acceptance realtime",
+            ManagerId = managerId,
+            Status = MissionStatus.PendingAcceptance
+        };
+        foreach (var (userId, _, assignmentRole) in members)
+        {
+            db.Users.Add(new User { Id = userId, FullName = assignmentRole, Status = "Active" });
+            mission.Assignments.Add(new MissionAssignment
+            {
+                UserId = userId,
+                AssignmentRole = assignmentRole,
+                Status = MissionAssignmentStatus.Active,
+                ResponseStatus = MissionAssignmentResponse.Pending,
+                IsRequired = true
+            });
+        }
+        db.Missions.Add(mission);
+        TestRegion.PlaceWithMembers(db, mission);
+        await db.SaveChangesAsync();
+
+        var notifier = new Mock<IMissionRealtimeNotifier>();
+        var events = new System.Collections.Generic.List<MissionLifecycleEventDto>();
+        notifier.Setup(n => n.NotifyAsync(It.IsAny<MissionLifecycleEventDto>(), It.IsAny<CancellationToken>()))
+            .Callback<MissionLifecycleEventDto, CancellationToken>((evt, _) => events.Add(evt))
+            .Returns(Task.CompletedTask);
+        var service = new MissionLifecycleService(db, currentUser.Object, notifier.Object);
+
+        for (var index = 0; index < members.Length; index++)
+        {
+            var (userId, userRole, assignmentRole) = members[index];
+            currentUser.SetupGet(u => u.UserId).Returns(userId);
+            currentUser.SetupGet(u => u.Roles).Returns(new[] { userRole });
+            var expectedStatus = index == members.Length - 1 ? MissionStatus.Confirmed : MissionStatus.PendingAcceptance;
+
+            var assignment = await service.AcceptAssignmentAsync(mission.Id, CancellationToken.None);
+
+            assignment.ResponseStatus.Should().Be(MissionAssignmentResponse.Accepted);
+            mission.Status.Should().Be(expectedStatus);
+            events.Should().HaveCount(index + 1);
+            var evt = events[index];
+            evt.MissionId.Should().Be(mission.Id.ToString());
+            evt.Type.Should().Be("CONFIRMED");
+            evt.ActorId.Should().Be(userId.ToString());
+            evt.ActorRole.Should().Be(assignmentRole);
+            evt.Status.Should().Be(expectedStatus.ToString());
+
+            await service.AcceptAssignmentAsync(mission.Id, CancellationToken.None);
+            events.Should().HaveCount(index + 1, "accepting an already accepted assignment does not emit again");
+        }
     }
 
     [Fact]
@@ -681,6 +837,7 @@ public class MissionLinearWorkflowTests
         });
 
         db.Missions.Add(mission);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var notifierMock = new Mock<IMissionRealtimeNotifier>();
@@ -732,6 +889,7 @@ public class MissionLinearWorkflowTests
             ResponseStatus = MissionAssignmentResponse.Accepted
         });
         db.Missions.Add(mission);
+        TestRegion.PlaceWithMembers(db, mission);
         await db.SaveChangesAsync();
 
         var service = new MissionLifecycleService(db, userInspectorMock.Object);

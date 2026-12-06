@@ -83,9 +83,8 @@ public class SystemSettingService : ISystemSettingService
         var expiryMinutes = await GetIntAsync(SettingKeys.OtpExpiryMinutes, 15, ct);
         var cooldownSeconds = await GetIntAsync(SettingKeys.OtpCooldownSeconds, 30, ct);
         var maxAttempts = await GetIntAsync(SettingKeys.OtpMaxAttempts, 5, ct);
-        var bypassCode = await GetStringAsync(SettingKeys.OtpBypassCode, string.Empty, ct);
 
-        return new OtpSettingsDto(expiryMinutes, cooldownSeconds, maxAttempts, bypassCode);
+        return new OtpSettingsDto(expiryMinutes, cooldownSeconds, maxAttempts);
     }
 
     public async Task<TokenSettingsDto> GetTokenSettingsAsync(CancellationToken ct = default)
@@ -125,9 +124,17 @@ public class SystemSettingService : ISystemSettingService
         return new DroneThresholdSettingsDto(criticalBattery, warningBattery, minRfLink, validityDays);
     }
 
+    // Đã seed nhưng chưa có nơi dùng: ẩn khỏi màn System Settings để Admin không chỉnh một giá trị không có tác dụng.
+    private static readonly string[] KeysWithoutConsumer =
+    {
+        SettingKeys.AiDefaultPreferredModel,
+        SettingKeys.AiTimeoutSeconds,
+        SettingKeys.ScheduleDefaultPlannedDurationHours
+    };
+
     public async Task<IReadOnlyList<SystemSettingDto>> GetAllAsync(string? category = null, CancellationToken ct = default)
     {
-        var query = _db.SystemSettings.AsNoTracking().Where(s => !s.IsDeleted);
+        var query = _db.SystemSettings.AsNoTracking().Where(s => !s.IsDeleted && !KeysWithoutConsumer.Contains(s.Key));
         if (!string.IsNullOrWhiteSpace(category))
         {
             query = query.Where(s => s.Category == category);

@@ -120,11 +120,11 @@ if (!string.IsNullOrEmpty(builder.Configuration["RabbitMQ:HostName"]))
     builder.Services.AddHostedService<AIAnalysisStatusChangedConsumer>();
     builder.Services.AddHostedService<MissionLifecycleRealtimeConsumer>();
     builder.Services.AddHostedService<AssessmentRealtimeConsumer>();
+    builder.Services.AddHostedService<MaintenanceTicketRealtimeConsumer>();
 }
 
 // Register Hangfire background jobs in DI so Hangfire JobActivator can resolve them
 builder.Services.AddTransient<CleanupJob>();
-builder.Services.AddTransient<DailySummaryJob>();
 builder.Services.AddTransient<PushNotificationsJob>();
 builder.Services.AddTransient<ScheduledNotificationJob>();
 builder.Services.AddTransient<MissionConfirmationOverdueJob>();
@@ -212,7 +212,8 @@ if (!string.IsNullOrWhiteSpace(normalizedHangfireConnection))
     try
     {
         RecurringJob.AddOrUpdate<CleanupJob>("auto-cleanup-job", job => job.Execute(), Cron.Weekly);
-        RecurringJob.AddOrUpdate<DailySummaryJob>("daily-summary-job", job => job.Execute(), Cron.Daily);
+        // Đã bỏ bản tin hằng ngày (số liệu toàn hệ thống, không lọc vùng); gỡ lịch cũ còn lưu trong Hangfire.
+        RecurringJob.RemoveIfExists("daily-summary-job");
         RecurringJob.AddOrUpdate<PushNotificationsJob>("push-notifications-sync", job => job.Execute(), Cron.Minutely);
         RecurringJob.AddOrUpdate<MissionConfirmationOverdueJob>("mission-confirmation-overdue-job", job => job.Execute(), Cron.Minutely);
     }
@@ -275,3 +276,5 @@ static int? TryGetIntConnectionValue(DbConnectionStringBuilder builder, string k
 
     return null;
 }
+
+public partial class Program;

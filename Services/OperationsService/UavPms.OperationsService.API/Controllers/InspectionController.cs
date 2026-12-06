@@ -27,11 +27,11 @@ public class InspectionController : ControllerBase
     /// Upload ảnh kiểm tra chuyến bay
     /// </summary>
     [HttpPost("upload")]
-    [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    // Upload ảnh/video trong nhiệm vụ: Inspector, Analyst; Manager không upload (spec §4).
+    [Authorize(Roles = UserRoles.AdminInspectorAnalyst)]
     [Consumes("multipart/form-data")]
     public async Task<IActionResult> UploadImage(
         [FromForm] Guid missionId,
-        [FromForm] Guid? towerId,
         [FromForm] DateTime capturedAt,
         [FromForm] double? latitude,
         [FromForm] double? longitude,
@@ -43,7 +43,6 @@ public class InspectionController : ControllerBase
         var command = new UploadInspectionImageCommand
         {
             MissionId = missionId,
-            TowerId = towerId,
             CapturedAt = capturedAt,
             Latitude = latitude,
             Longitude = longitude,

@@ -49,6 +49,24 @@ public class UserRoleConfiguration : IEntityTypeConfiguration<UserRole>
     }
 }
 
+public class RegionConfiguration : IEntityTypeConfiguration<Region>
+{
+    public void Configure(EntityTypeBuilder<Region> builder)
+    {
+        builder.ToTable("Regions");
+        builder.HasKey(e => e.Id);
+    }
+}
+
+public class UserGeographicScopeConfiguration : IEntityTypeConfiguration<UserGeographicScope>
+{
+    public void Configure(EntityTypeBuilder<UserGeographicScope> builder)
+    {
+        builder.ToTable("UserGeographicScopes");
+        builder.HasKey(e => e.Id);
+    }
+}
+
 public class TowerConfiguration : IEntityTypeConfiguration<Tower>
 {
     public void Configure(EntityTypeBuilder<Tower> builder)
@@ -56,7 +74,7 @@ public class TowerConfiguration : IEntityTypeConfiguration<Tower>
         builder.ToTable("Towers");
         builder.HasKey(e => e.Id);
         builder.Property(e => e.TowerCode).HasMaxLength(50);
-        builder.Property(e => e.PoleType).HasMaxLength(100);
+        builder.Property(e => e.TowerType).HasMaxLength(100);
         builder.Property(e => e.Address).HasMaxLength(500);
         builder.Property(e => e.Geom).HasColumnType("geometry");
         builder.HasIndex(e => e.Geom).HasMethod("gist");
@@ -95,6 +113,15 @@ public class MissionConfiguration : IEntityTypeConfiguration<Mission>
     }
 }
 
+public class MissionTargetConfiguration : IEntityTypeConfiguration<MissionTarget>
+{
+    public void Configure(EntityTypeBuilder<MissionTarget> builder)
+    {
+        builder.ToTable("MissionTargets");
+        builder.HasKey(e => e.Id);
+    }
+}
+
 public class MissionAssignmentConfiguration : IEntityTypeConfiguration<MissionAssignment>
 {
     public void Configure(EntityTypeBuilder<MissionAssignment> builder)
@@ -128,6 +155,7 @@ public class InspectionMediaConfiguration : IEntityTypeConfiguration<InspectionM
         builder.Property(e => e.FileUrl).HasMaxLength(2048);
         builder.Property(e => e.Checksum).HasMaxLength(64);
         builder.HasIndex(e => e.Checksum).IsUnique().HasFilter("\"Checksum\" IS NOT NULL");
+        builder.Property(e => e.GpsTrackJson).HasColumnType("jsonb");
 
         builder.HasOne(e => e.Mission)
             .WithMany(m => m.InspectionMedias)

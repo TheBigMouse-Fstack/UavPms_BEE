@@ -224,7 +224,7 @@ public class PreMissionAssessmentServiceTests
         });
 
         // Add an available drone with valid technical inspection
-        var drone = new Uav { Id = Guid.NewGuid(), UavCode = "DRONE-01", OperationalStatus = DroneOperationalStatus.Available };
+        var drone = new Uav { Id = Guid.NewGuid(), UavCode = "DRONE-01", AssignedRegionId = region.Id, OperationalStatus = DroneOperationalStatus.Available };
         drone.TechnicalInspections.Add(new DroneTechnicalInspection
         {
             DroneId = drone.Id,
@@ -243,7 +243,7 @@ public class PreMissionAssessmentServiceTests
         var evaluated = await service.EvaluateAsync(assessment.Id, CancellationToken.None);
 
         evaluated.Status.Should().Be(PreMissionAssessmentStatus.Ready);
-        evaluated.PersonnelCandidates.Should().HaveCount(5);
+        evaluated.PersonnelCandidates.Should().HaveCount(4);
 
         var cleanCand = evaluated.PersonnelCandidates.Single(x => x.UserId == eligibleInspector.Id);
         cleanCand.IsEligible.Should().BeTrue();
@@ -254,9 +254,124 @@ public class PreMissionAssessmentServiceTests
         busyCand.ReasonCode.Should().Be("SCHEDULE_CONFLICT");
         busyCand.AvailabilityStatus.Should().Be(ResourceAvailabilityStatus.Unavailable);
 
-        var outScopeCand = evaluated.PersonnelCandidates.Single(x => x.UserId == outOfScopeInspector.Id);
-        outScopeCand.IsEligible.Should().BeFalse();
-        outScopeCand.ReasonCode.Should().Be("OUTSIDE_MANAGEMENT_SCOPE");
+        evaluated.PersonnelCandidates.Should().NotContain(x => x.UserId == outOfScopeInspector.Id);
+    }
+
+    /// <summary>Phiếu có Inspector bị trùng booking ở khung giờ ban đầu, để đổi lịch có thể giải xung đột.</summary>
+    private static async Task<(ApplicationDbContext Db, PreMissionAssessmentService Service, PreMissionAssessment Assessment, Guid BusyInspectorId)>
+        SeedAssessmentWithBookedInspectorAsync(DateTime start, DateTime end)
+    {
+        var managerId = Guid.NewGuid();
+        var user = CreateUserMock(managerId, UserRoles.Manager);
+        var db = CreateContext(user.Object);
+
+        db.Users.Add(new User { Id = managerId, Status = "Active" });
+        var region = new Region { Id = Guid.NewGuid(), Code = "REG-RESCHEDULE" };
+        db.Regions.Add(region);
+        db.UserGeographicScopes.Add(new UserGeographicScope { UserId = managerId, RegionId = region.Id });
+
+        var roleInspector = new Role { RoleName = UserRoles.Inspector };
+        db.Roles.Add(roleInspector);
+        var busyInspector = new User { Id = Guid.NewGuid(), Status = "Active", IsEmailVerified = true, FullName = "Inspector Busy" };
+        busyInspector.UserRoles.Add(new UserRole { Role = roleInspector });
+        db.UserGeographicScopes.Add(new UserGeographicScope { UserId = busyInspector.Id, RegionId = region.Id });
+        db.Users.Add(busyInspector);
+        db.ResourceBookings.Add(new ResourceBooking
+        {
+            UserId = busyInspector.Id,
+            StartAt = start.AddHours(-1),
+            EndAt = end.AddHours(1),
+            Status = ResourceBookingStatus.Active
+        });
+
+        var tower = new Tower { Id = Guid.NewGuid(), RegionId = region.Id, TowerCode = "T-01", Geom = new Point(106.5, 10.5) { SRID = 4326 } };
+        db.Towers.Add(tower);
+        await db.SaveChangesAsync();
+
+        var service = new PreMissionAssessmentService(db, user.Object);
+        var assessment = await service.CreateAsync(region.Id, start, end, new[] { tower.Id }, CancellationToken.None);
+        return (db, service, assessment, busyInspector.Id);
+    }
+
+    [Fact]
+    public async Task ReEvaluate_WithNewSchedule_RecalculatesBookingConflictOnSameAssessment()
+    {
+        var start = DateTime.UtcNow.AddDays(2);
+        var end = start.AddHours(3);
+        var (db, service, assessment, busyInspectorId) = await SeedAssessmentWithBookedInspectorAsync(start, end);
+        await using var _ = db;
+
+        var before = await service.EvaluateAsync(assessment.Id, CancellationToken.None);
+        before.PersonnelCandidates.Single(x => x.UserId == busyInspectorId).ReasonCode.Should().Be("SCHEDULE_CONFLICT");
+
+        var newStart = start.AddDays(1);
+        var newEnd = end.AddDays(1);
+        var moved = await service.ReEvaluateAsync(assessment.Id,
+            new ReEvaluateAssessmentRequest { PlannedStart = newStart, PlannedEnd = newEnd }, CancellationToken.None);
+
+        moved.Id.Should().Be(assessment.Id);
+        moved.PersonnelCandidates.Single(x => x.UserId == busyInspectorId).IsEligible.Should().BeTrue();
+
+        db.ChangeTracker.Clear();
+        var stored = await db.PreMissionAssessments.SingleAsync(x => x.Id == assessment.Id);
+        stored.PlannedStart.Should().Be(newStart);
+        stored.PlannedEnd.Should().Be(newEnd);
+
+        // Chỉ gửi PlannedEnd: PlannedStart giữ giá trị đang lưu.
+        var extended = await service.ReEvaluateAsync(assessment.Id,
+            new ReEvaluateAssessmentRequest { PlannedEnd = newEnd.AddHours(1) }, CancellationToken.None);
+        extended.PlannedStart.Should().Be(newStart);
+        extended.PlannedEnd.Should().Be(newEnd.AddHours(1));
+    }
+
+    [Fact]
+    public async Task ReEvaluate_WithInvalidSchedule_IsRejectedAndNothingIsSaved()
+    {
+        var start = DateTime.UtcNow.AddDays(2);
+        var end = start.AddHours(3);
+        var (db, service, assessment, _) = await SeedAssessmentWithBookedInspectorAsync(start, end);
+        await using var __ = db;
+        var headcountBefore = AssessmentFindings.ReadHeadcount(assessment.Findings);
+
+        var endBeforeStart = () => service.ReEvaluateAsync(assessment.Id,
+            new ReEvaluateAssessmentRequest(InspectorCount: 3) { PlannedEnd = start }, CancellationToken.None);
+        await endBeforeStart.Should().ThrowAsync<BusinessRuleException>().WithMessage("INVALID_PLANNED_TIME*");
+
+        var endInPast = () => service.ReEvaluateAsync(assessment.Id,
+            new ReEvaluateAssessmentRequest
+            {
+                PlannedStart = DateTime.UtcNow.AddHours(-3),
+                PlannedEnd = DateTime.UtcNow.AddHours(-1)
+            }, CancellationToken.None);
+        await endInPast.Should().ThrowAsync<BusinessRuleException>().WithMessage("INVALID_PLANNED_TIME*");
+
+        db.ChangeTracker.Clear();
+        var stored = await db.PreMissionAssessments.SingleAsync(x => x.Id == assessment.Id);
+        stored.PlannedStart.Should().Be(start);
+        stored.PlannedEnd.Should().Be(end);
+        AssessmentFindings.ReadHeadcount(stored.Findings).Should().Be(headcountBefore);
+    }
+
+    [Theory]
+    [InlineData(PreMissionAssessmentStatus.Completed, "ASSESSMENT_ALREADY_COMPLETED")]
+    [InlineData(PreMissionAssessmentStatus.Cancelled, "ASSESSMENT_CANCELLED")]
+    public async Task ReEvaluate_WithNewSchedule_OnClosedAssessment_IsRejected(PreMissionAssessmentStatus status, string code)
+    {
+        var start = DateTime.UtcNow.AddDays(2);
+        var end = start.AddHours(3);
+        var (db, service, assessment, _) = await SeedAssessmentWithBookedInspectorAsync(start, end);
+        await using var __ = db;
+        assessment.Status = status;
+        await db.SaveChangesAsync();
+
+        var act = () => service.ReEvaluateAsync(assessment.Id,
+            new ReEvaluateAssessmentRequest { PlannedStart = start.AddDays(1), PlannedEnd = end.AddDays(1) }, CancellationToken.None);
+        await act.Should().ThrowAsync<BusinessRuleException>().WithMessage(code + "*");
+
+        db.ChangeTracker.Clear();
+        var stored = await db.PreMissionAssessments.SingleAsync(x => x.Id == assessment.Id);
+        stored.PlannedStart.Should().Be(start);
+        stored.PlannedEnd.Should().Be(end);
     }
 
     [Fact]
@@ -278,7 +393,7 @@ public class PreMissionAssessmentServiceTests
         db.UserGeographicScopes.Add(new UserGeographicScope { UserId = inspector.Id, RegionId = region.Id });
         db.Users.Add(inspector);
 
-        var drone = new Uav { Id = Guid.NewGuid(), UavCode = "DRONE-01", OperationalStatus = DroneOperationalStatus.Available };
+        var drone = new Uav { Id = Guid.NewGuid(), UavCode = "DRONE-01", AssignedRegionId = region.Id, OperationalStatus = DroneOperationalStatus.Available };
         drone.TechnicalInspections.Add(new DroneTechnicalInspection
         {
             DroneId = drone.Id,
@@ -316,6 +431,8 @@ public class PreMissionAssessmentServiceTests
         db.Users.Add(new User { Id = managerId, Status = "Active" });
         var region = new Region { Id = Guid.NewGuid(), Code = "REG-01" };
         db.Regions.Add(region);
+        // Người tạo không được bỏ qua vùng (BD-07): Manager đọc hồ sơ vì có vùng của hồ sơ.
+        db.UserGeographicScopes.Add(new UserGeographicScope { UserId = managerId, RegionId = region.Id });
 
         var assessment = new PreMissionAssessment
         {
@@ -646,6 +763,8 @@ public class PreMissionAssessmentServiceTests
         db.Users.Add(new User { Id = managerId, Status = "Active" });
         var region = new Region { Id = Guid.NewGuid(), Code = "REG-01" };
         db.Regions.Add(region);
+        // Người tạo không được bỏ qua vùng (BD-07): Manager đọc hồ sơ vì có vùng của hồ sơ.
+        db.UserGeographicScopes.Add(new UserGeographicScope { UserId = managerId, RegionId = region.Id });
 
         var a1 = new PreMissionAssessment
         {
@@ -697,6 +816,8 @@ public class PreMissionAssessmentServiceTests
         db.Users.Add(new User { Id = managerId, Status = "Active" });
         var region = new Region { Id = Guid.NewGuid(), Code = "REG-01" };
         db.Regions.Add(region);
+        // Người tạo không được bỏ qua vùng (BD-07): Manager đọc hồ sơ vì có vùng của hồ sơ.
+        db.UserGeographicScopes.Add(new UserGeographicScope { UserId = managerId, RegionId = region.Id });
 
         var a1 = new PreMissionAssessment
         {

@@ -12,6 +12,7 @@ using UavPms.OperationsService.Application.Features.Missions.Queries.GetMyMissio
 using UavPms.OperationsService.Application.Features.Missions.Queries.ListMissions;
 using UavPms.Shared.Contracts.Constants;
 
+using UavPms.OperationsService.Application.Features.Assessments;
 using UavPms.OperationsService.Application.Features.Assessments.DTOs;
 using UavPms.OperationsService.Application.Features.Missions.DTOs;
 using UavPms.OperationsService.Application.Features.Telemetry.DTOs;
@@ -27,16 +28,49 @@ public class MissionController : ControllerBase
 {
     private readonly ISender _mediator;
     private readonly IMissionLifecycleService? _lifecycle;
-    private readonly IDroneTelemetryService? _telemetryService;
+    private readonly IPreMissionAssessmentService? _assessments;
 
     public MissionController(
         ISender mediator,
         IMissionLifecycleService? lifecycle = null,
-        IDroneTelemetryService? telemetryService = null)
+        IPreMissionAssessmentService? assessments = null)
     {
         _mediator = mediator;
         _lifecycle = lifecycle;
-        _telemetryService = telemetryService;
+        _assessments = assessments;
+    }
+
+    /// <summary>Nội dung nhiệm vụ nháp (tạo từ hồ sơ tiền nhiệm vụ với saveAsDraft) để mở lại màn hình sửa.</summary>
+    [HttpGet("{id:guid}/draft")]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
+    public async Task<IActionResult> GetDraft(Guid id, CancellationToken ct)
+    {
+        var draft = await _assessments!.GetDraftMissionAsync(id, ct);
+        return Ok(new ApiResponse(true, "Draft mission retrieved", draft));
+    }
+
+    /// <summary>Sửa nhiệm vụ nháp: thông tin, nhân sự theo 3 vai trò, UAV. Nháp không khóa lịch và chưa báo ai.</summary>
+    [HttpPut("{id:guid}/draft")]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
+    public async Task<IActionResult> UpdateDraft(Guid id, [FromBody] UpdateDraftMissionRequest request, CancellationToken ct)
+    {
+        var draft = await _assessments!.UpdateDraftMissionAsync(id, request, ct);
+        return Ok(new ApiResponse(true, "Draft mission saved", draft));
+    }
+
+    /// <summary>Gửi xác nhận nhiệm vụ nháp: kiểm tra đủ điều kiện, khóa lịch, chuyển Draft → PendingAcceptance và báo thành viên.</summary>
+    [HttpPost("{id:guid}/dispatch")]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
+    public async Task<IActionResult> DispatchDraft(Guid id, [FromBody] DispatchDraftMissionRequest? request, CancellationToken ct)
+    {
+        var mission = await _assessments!.DispatchDraftMissionAsync(id, request, ct);
+        return Ok(new ApiResponse(true, "Mission dispatched", new
+        {
+            mission.Id,
+            mission.MissionCode,
+            Status = mission.Status.ToString(),
+            mission.ConfirmationDeadline
+        }));
     }
 
     [HttpPost("{id:guid}/scope/resolve")]
@@ -90,7 +124,8 @@ public class MissionController : ControllerBase
     public async Task<IActionResult> AssignDrone(Guid id, [FromBody] MissionDroneRequest request, CancellationToken ct) { await _lifecycle!.AssignDroneAsync(id, request.DroneId, ct); return Ok(new ApiResponse(true, "Mission drone assigned")); }
 
     [HttpPost("{id:guid}/check-in")]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    // Chỉ Inspector được giao (SystemAdmin khi được giao làm Inspector) check-in; service kiểm tra phân công.
+    [Authorize(Roles = UserRoles.AdminInspector)]
     public async Task<IActionResult> CheckIn(Guid id, [FromBody] MissionCheckInRequest? request = null, CancellationToken ct = default)
     {
         if (request?.Latitude.HasValue == true && (request.Latitude < -90 || request.Latitude > 90))
@@ -103,8 +138,18 @@ public class MissionController : ControllerBase
         return Ok(new ApiResponse(true, "Checked in", MapCheckIn(checkIn)));
     }
 
+    [HttpPut("{id:guid}/targets/{towerId:guid}/inspection")]
+    // UC-MF03-04: Inspector được giao (hoặc SystemAdmin) đánh dấu cột Inspected/Skipped khi đang bay; service kiểm tra phân công.
+    [Authorize(Roles = UserRoles.AdminInspector)]
+    public async Task<IActionResult> RecordTargetProgress(Guid id, Guid towerId, [FromBody] RecordTargetProgressRequest request, CancellationToken ct)
+    {
+        var progress = await _lifecycle!.RecordTargetProgressAsync(id, towerId, request.Status, request.SkipReason, ct);
+        return Ok(new ApiResponse(true, "Target progress recorded", progress));
+    }
+
     [HttpPost("{id:guid}/assignments/accept")]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    // Chỉ người được giao (service kiểm tra assignment của chính họ); Manager không được giao nên không liệt kê.
+    [Authorize(Roles = UserRoles.AdminInspectorAnalystTechnician)]
     public async Task<IActionResult> AcceptAssignment(Guid id, CancellationToken ct)
     {
         if (_lifecycle == null) return BadRequest(new ApiResponse(false, "Lifecycle service unavailable"));
@@ -113,7 +158,7 @@ public class MissionController : ControllerBase
     }
 
     [HttpPost("{id:guid}/assignments/postpone")]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [Authorize(Roles = UserRoles.AdminInspectorAnalystTechnician)]
     public async Task<IActionResult> PostponeAssignment(Guid id, [FromBody] PostponeAssignmentRequest request, CancellationToken ct)
     {
         if (_lifecycle == null) return BadRequest(new ApiResponse(false, "Lifecycle service unavailable"));
@@ -122,14 +167,14 @@ public class MissionController : ControllerBase
     }
 
     [HttpPost("{id:guid}/start")]
-    [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    // FR-008: Inspector đã check-in (hoặc SystemAdmin) bắt đầu bay.
+    [Authorize(Roles = UserRoles.AdminInspector)]
     public async Task<IActionResult> Start(Guid id, CancellationToken ct) { await _lifecycle!.StartAsync(id, ct); return Ok(new ApiResponse(true, "Mission started")); }
     [HttpPost("{id:guid}/complete")]
     [Authorize(Roles = UserRoles.AdminManagerInspector)]
     public async Task<IActionResult> Complete(Guid id, CancellationToken ct) { await _lifecycle!.CompleteAsync(id, ct); return Ok(new ApiResponse(true, "Mission completed")); }
 
     [HttpPost("{id:guid}/flight-log")]
-    [HttpPost("{id:guid}/flight-logs")]
     [Authorize(Roles = UserRoles.AdminManagerInspector)]
     public async Task<IActionResult> UploadFlightLog(Guid id, [FromBody] UploadFlightLogRequest request, CancellationToken ct)
     {
@@ -145,23 +190,6 @@ public class MissionController : ControllerBase
         if (_lifecycle == null) return BadRequest(new ApiResponse(false, "Lifecycle service unavailable"));
         var logs = await _lifecycle.GetFlightLogsAsync(id, ct);
         return Ok(new ApiResponse(true, "Flight logs retrieved successfully", logs.Select(MapFlightLog)));
-    }
-
-    [HttpGet("{id:guid}/telemetry")]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
-    public async Task<IActionResult> GetMissionTelemetry(
-        Guid id,
-        [FromQuery] DateTime? from = null,
-        [FromQuery] DateTime? to = null,
-        [FromQuery] int page = 1,
-        [FromQuery] int pageSize = 100,
-        CancellationToken ct = default)
-    {
-        if (_telemetryService == null)
-            return BadRequest(new ApiResponse(false, "Telemetry service unavailable"));
-
-        var result = await _telemetryService.GetMissionTelemetryAsync(id, from, to, page, pageSize, ct);
-        return Ok(result);
     }
 
     [HttpPost("{id:guid}/incidents")]
@@ -183,37 +211,25 @@ public class MissionController : ControllerBase
     }
 
     [HttpPost("{id:guid}/media")]
-    [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    // Upload ảnh/video trong nhiệm vụ: Inspector, Analyst; Manager không upload (spec §4).
+    [Authorize(Roles = UserRoles.AdminInspectorAnalyst)]
     [Consumes("multipart/form-data")]
     public async Task<IActionResult> UploadMedia(
         Guid id,
-        [FromForm] Guid? towerId,
-        [FromForm] DateTime capturedAt,
+        [FromForm] DateTime? capturedAt,
         [FromForm] double? latitude,
         [FromForm] double? longitude,
         IFormFile file,
         CancellationToken ct = default)
     {
-        if (!towerId.HasValue || towerId.Value == Guid.Empty)
-        {
-            // Không chỉ định cột: dùng cột đầu tiên của nhiệm vụ nếu có (video hành lang có thể không gắn cột).
-            var missionDetails = await _mediator.Send(new GetMissionDetailsQuery(id), ct);
-            var firstTowerId = missionDetails?.Targets.Select(t => t.TowerId).FirstOrDefault(t => t != Guid.Empty);
-            towerId = firstTowerId.HasValue && firstTowerId.Value != Guid.Empty ? firstTowerId : null;
-        }
-
-        if (capturedAt == default)
-        {
-            capturedAt = DateTime.UtcNow;
-        }
-
+        // FR-012: FE không gửi cột; handler đọc EXIF (GPS, DateTimeOriginal), gắn cột mục tiêu gần nhất và chỉ dùng
+        // giờ hiện tại khi EXIF cũng không có giờ chụp.
         await using var stream = file?.OpenReadStream() ?? Stream.Null;
 
         var command = new UavPms.OperationsService.Application.Features.Inspections.Commands.UploadImage.UploadInspectionImageCommand
         {
             MissionId = id,
-            TowerId = towerId,
-            CapturedAt = capturedAt,
+            CapturedAt = capturedAt ?? default,
             Latitude = latitude,
             Longitude = longitude,
             FileStream = stream,
@@ -234,7 +250,7 @@ public class MissionController : ControllerBase
     }
 
     [HttpPost("{id:guid}/confirm")]
-    [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    [Authorize(Roles = UserRoles.AdminInspector)]
     public async Task<IActionResult> Confirm(Guid id, [FromBody] ConfirmMissionRequest? request = null, CancellationToken ct = default)
     {
         if (_lifecycle == null) return BadRequest(new ApiResponse(false, "Lifecycle service unavailable"));
@@ -319,7 +335,8 @@ public class MissionController : ControllerBase
     }
 
     [HttpGet("{id:guid}/detections")]
-    [Authorize(Roles = UserRoles.Analyst)]
+    // Mọi thành viên nhiệm vụ và Manager trong vùng được xem; service kiểm tra chi tiết (RequireViewMissionDefects).
+    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
     public async Task<IActionResult> GetDetections(
         Guid id,
         [FromQuery] string? status = null,
@@ -334,7 +351,7 @@ public class MissionController : ControllerBase
 
     [HttpPost("{missionId:guid}/detections/{detectionId:guid}/review")]
     [HttpPut("{missionId:guid}/detections/{detectionId:guid}/review")]
-    [Authorize(Roles = UserRoles.Analyst)]
+    [Authorize(Roles = UserRoles.AdminAnalyst)]
     public async Task<IActionResult> ReviewDetection(
         Guid missionId,
         Guid detectionId,

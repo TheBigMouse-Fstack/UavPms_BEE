@@ -33,7 +33,8 @@ public static class DroneReadinessEvaluator
             .Select(id => byId.TryGetValue(id, out var g) ? g : null)
             .ToList<Geometry?>();
 
-        return (UavScopeSuitabilityPolicy.EstimateCorridorKm(orderedGeometries), ordered.Count);
+        var flightPlan = await MissionResourceGuard.GetFlightPlanningSettingsAsync(db, ct);
+        return (UavScopeSuitabilityPolicy.EstimateCorridorKm(orderedGeometries, flightPlan.FallbackTowerSpacingKm), ordered.Count);
     }
 
     public static async Task<IReadOnlyList<(Uav Drone, DroneEligibilityResult Result)>> EvaluateAsync(
@@ -43,11 +44,15 @@ public static class DroneReadinessEvaluator
         double corridorKm,
         int towerCount,
         CancellationToken ct,
-        IReadOnlyCollection<Guid>? onlyDroneIds = null)
+        IReadOnlyCollection<Guid>? onlyDroneIds = null,
+        Guid? onlyRegionId = null)
     {
         var dronesQuery = db.Uavs.Where(x => !x.IsDeleted);
         if (onlyDroneIds != null)
             dronesQuery = dronesQuery.Where(x => onlyDroneIds.Contains(x.Id));
+        // Drone vùng nào chỉ dùng cho hồ sơ vùng đó; Drone chưa gắn vùng (null) không bao giờ khớp.
+        if (onlyRegionId.HasValue)
+            dronesQuery = dronesQuery.Where(x => x.AssignedRegionId == onlyRegionId.Value);
         var drones = await dronesQuery.OrderBy(x => x.UavCode).ToListAsync(ct);
         var droneIds = drones.Select(d => d.Id).ToList();
 
@@ -66,6 +71,7 @@ public static class DroneReadinessEvaluator
                         b.EndAt > plannedStart)
             .ToListAsync(ct);
 
+        var flightPlan = await MissionResourceGuard.GetFlightPlanningSettingsAsync(db, ct);
         var inspectionsByDrone = inspections.ToLookup(t => t.DroneId);
         var bookingsByDrone = bookings.ToLookup(b => b.DroneId!.Value);
 
@@ -77,7 +83,8 @@ public static class DroneReadinessEvaluator
                 plannedStart,
                 plannedEnd,
                 corridorKm,
-                towerCount)))
+                towerCount,
+                flightPlan)))
             .ToList();
     }
 }

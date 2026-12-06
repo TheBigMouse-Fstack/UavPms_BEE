@@ -83,7 +83,7 @@ public class MissionPriorityAndSchedulingTests
             assessment.Id,
             "Urgent Tower Check",
             "Emergency mission",
-            new List<MissionPersonnelAssignmentRequest> { new(inspectorId, "INSPECTOR", true) },
+            FieldUsers.WithSupportRoles(db, assessment, new MissionPersonnelAssignmentRequest(inspectorId, "INSPECTOR", true)),
             new List<Guid> { drone.Id },
             Priority: MissionPriority.Emergency,
             EmergencyReason: ""
@@ -134,7 +134,7 @@ public class MissionPriorityAndSchedulingTests
             assessment.Id,
             "Urgent Conductor Check",
             "Emergency mission description",
-            new List<MissionPersonnelAssignmentRequest> { new(inspectorId, "INSPECTOR", true) },
+            FieldUsers.WithSupportRoles(db, assessment, new MissionPersonnelAssignmentRequest(inspectorId, "INSPECTOR", true)),
             new List<Guid> { drone.Id },
             Priority: MissionPriority.Emergency,
             Objective: InspectionObjective.IncidentFollowUp,
@@ -221,7 +221,7 @@ public class MissionPriorityAndSchedulingTests
             assessment.Id,
             "Emergency Overlapping Check",
             "Urgent request",
-            new List<MissionPersonnelAssignmentRequest> { new(inspectorId, "INSPECTOR", true) },
+            FieldUsers.WithSupportRoles(db, assessment, new MissionPersonnelAssignmentRequest(inspectorId, "INSPECTOR", true)),
             new List<Guid> { drone.Id },
             Priority: MissionPriority.Emergency,
             EmergencyReason: "Flashover occurred on line segment."
@@ -242,8 +242,9 @@ public class MissionPriorityAndSchedulingTests
     [Fact]
     public async Task MissionOrdering_ShouldOrderEmergencyFirst_ThenPlannedStart_ThenCreatedAt()
     {
+        // Test thứ tự sắp xếp, không phải phân quyền: SystemAdmin thấy mọi nhiệm vụ nên danh sách đủ 5 dòng.
         var managerId = Guid.NewGuid();
-        var user = CreateUserMock(managerId, UserRoles.Manager);
+        var user = CreateUserMock(managerId, UserRoles.SystemAdmin);
         await using var db = CreateContext(user.Object);
 
         db.Users.Add(new User { Id = managerId, Status = "Active" });

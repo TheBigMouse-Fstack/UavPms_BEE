@@ -46,14 +46,22 @@ public class MaintenanceTicketController : ControllerBase
         return Ok(new ApiResponse(true, "Technician assigned successfully.", result));
     }
 
+    [HttpPut("{id:guid}/due-date")]
+    [Authorize(Roles = UserRoles.AdminAndManager)]
+    public async Task<IActionResult> ExtendDueDate([FromRoute] Guid id, [FromBody] ExtendTicketDueDateRequest request, CancellationToken ct)
+    {
+        var result = await _ticketService.ExtendDueDateAsync(id, request.DueDate, ct);
+        return Ok(new ApiResponse(true, "Ticket due date extended successfully.", result));
+    }
+
     /// <summary>
     /// Danh sách kỹ thuật viên đang hoạt động và số phiếu chưa đóng của từng người
     /// </summary>
     [HttpGet("technicians")]
     [Authorize(Roles = UserRoles.AdminAndManager)]
-    public async Task<IActionResult> GetTechnicians(CancellationToken ct)
+    public async Task<IActionResult> GetTechnicians([FromQuery] Guid? ticketId, CancellationToken ct)
     {
-        var result = await _ticketService.GetTechniciansAsync(ct);
+        var result = await _ticketService.GetTechniciansAsync(ticketId, ct);
         return Ok(new ApiResponse(true, "Technicians retrieved successfully.", result));
     }
 
@@ -64,7 +72,7 @@ public class MaintenanceTicketController : ControllerBase
     [Authorize(Roles = UserRoles.AdminManagerTechnician)]
     public async Task<IActionResult> UpdateStatus([FromRoute] Guid id, [FromBody] UpdateTicketStatusRequest request, CancellationToken ct)
     {
-        var result = await _ticketService.UpdateTicketStatusAsync(id, request.Status, ct);
+        var result = await _ticketService.UpdateTicketStatusAsync(id, request.Status, request.Reason, ct);
         return Ok(new ApiResponse(true, "Maintenance ticket status updated successfully.", result));
     }
 
@@ -72,16 +80,19 @@ public class MaintenanceTicketController : ControllerBase
     /// Upload ảnh minh chứng sau sửa chữa và ghi chú kỹ thuật viên
     /// </summary>
     [HttpPost("{id:guid}/proof")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    // Minh chứng và vật tư do Technician được giao ghi (spec §4); Manager chỉ xem/duyệt đóng.
+    [Authorize(Roles = UserRoles.Technician)]
     [Consumes("multipart/form-data")]
     public async Task<IActionResult> UploadProof(
         [FromRoute] Guid id,
         // No [FromForm] on IFormFile: Swashbuckle rejects it and the whole swagger.json fails (500).
         IFormFile file,
         [FromForm] string? technicianNotes,
+        // Before | After (FR-014: gửi nghiệm thu cần đủ cả hai); không gửi thì mặc định After như trước.
+        [FromForm] string? proofType,
         CancellationToken ct)
     {
-        var result = await _ticketService.UploadProofAsync(id, file, technicianNotes, ct);
+        var result = await _ticketService.UploadProofAsync(id, file, technicianNotes, proofType, ct);
         return Ok(new ApiResponse(true, "Repair proof photo uploaded successfully.", result));
     }
 
@@ -89,7 +100,7 @@ public class MaintenanceTicketController : ControllerBase
     /// Khai báo nhật ký vật tư thiết bị đã thay thế
     /// </summary>
     [HttpPost("{id:guid}/materials")]
-    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
+    [Authorize(Roles = UserRoles.Technician)]
     public async Task<IActionResult> LogMaterial([FromRoute] Guid id, [FromBody] LogMaterialRequest request, CancellationToken ct)
     {
         var result = await _ticketService.LogMaterialAsync(id, request, ct);
@@ -122,15 +133,17 @@ public class MaintenanceTicketController : ControllerBase
     /// Lấy danh sách toàn bộ phiếu bảo trì (có phân trang và bộ lọc)
     /// </summary>
     [HttpGet]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    // Inspector/Analyst không xem phiếu bảo trì (spec §4); service lọc theo vùng / phiếu được giao.
+    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
     public async Task<IActionResult> GetTickets(
         [FromQuery] int pageIndex = 0,
         [FromQuery] int pageSize = 10,
         [FromQuery] string? status = null,
         [FromQuery] string? priority = null,
+        [FromQuery] string? search = null,
         CancellationToken ct = default)
     {
-        var result = await _ticketService.GetTicketsAsync(pageIndex, pageSize, status, priority, ct);
+        var result = await _ticketService.GetTicketsAsync(pageIndex, pageSize, status, priority, search, ct);
         return Ok(new ApiResponse(true, "Maintenance tickets retrieved successfully.", result));
     }
 
@@ -138,7 +151,7 @@ public class MaintenanceTicketController : ControllerBase
     /// Lấy chi tiết phiếu bảo trì theo ID
     /// </summary>
     [HttpGet("{id:guid}")]
-    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [Authorize(Roles = UserRoles.AdminManagerTechnician)]
     public async Task<IActionResult> GetTicketById([FromRoute] Guid id, CancellationToken ct)
     {
         var result = await _ticketService.GetTicketByIdAsync(id, ct);

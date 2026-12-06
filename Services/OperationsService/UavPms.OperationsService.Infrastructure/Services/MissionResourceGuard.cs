@@ -20,8 +20,10 @@ internal static class MissionResourceGuard
     public const int DefaultConfirmationDeadlineHours = 24;
     public const int DefaultStartToleranceMinutes = 120;
     public const int DefaultAssessmentValidityHours = 168; // 7 days
+    public const int MaxAssessmentValidityHours = 168; // FR-006: trần 7 ngày, cấu hình dài hơn vẫn bị cắt
     public const int DefaultSchedulePlannedDurationHours = 4;
-    public const double DefaultCheckInGeofenceRadiusMeters = 200.0;
+    // Spec §5 Luồng 3 / FR-007: bán kính check-in mặc định 50 m (SystemSettings có thể đổi).
+    public const double DefaultCheckInGeofenceRadiusMeters = 50.0;
     public const int DefaultEmergencySlaDays = 1;
     public const int DefaultStandardSlaDays = 7;
 
@@ -185,6 +187,14 @@ internal static class MissionResourceGuard
         return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value > 0 ? value : defaultValue;
     }
 
+    /// <summary>Hiệu lực MF01 theo cấu hình hệ thống nhưng không bao giờ vượt <see cref="MaxAssessmentValidityHours"/>.</summary>
+    public static async Task<int> GetAssessmentValidityHoursAsync(ApplicationDbContext db, CancellationToken ct)
+    {
+        var configuredHours = await GetPositiveIntSettingAsync(
+            db, SettingKeys.AssessmentValidityHours, DefaultAssessmentValidityHours, ct);
+        return Math.Min(configuredHours, MaxAssessmentValidityHours);
+    }
+
     /// <summary>BR-09: positive double system setting (> 0) read without the settings service.</summary>
     public static async Task<double> GetPositiveDoubleSettingAsync(ApplicationDbContext db, string key, double defaultValue, CancellationToken ct)
     {
@@ -193,6 +203,20 @@ internal static class MissionResourceGuard
             .Select(s => s.Value)
             .FirstOrDefaultAsync(ct);
         return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value > 0 ? value : defaultValue;
+    }
+
+    /// <summary>Thông số ước tính chuyến bay MF01 (BR-21) từ SystemSettings; key thiếu / sai dùng giá trị mặc định.</summary>
+    public static async Task<FlightPlanningSettings> GetFlightPlanningSettingsAsync(ApplicationDbContext db, CancellationToken ct)
+    {
+        var defaults = FlightPlanningSettings.Default;
+        var reserve = await GetPositiveDoubleSettingAsync(db, SettingKeys.AssessmentReserveBatteryPercent, defaults.ReserveBatteryPercent, ct);
+        return new FlightPlanningSettings(
+            await GetPositiveDoubleSettingAsync(db, SettingKeys.AssessmentAverageSpeedKmh, defaults.AverageSpeedKmh, ct),
+            // Giữ lại >= 100% pin thì không còn phút bay nào: coi là cấu hình sai, dùng mặc định.
+            reserve < 100 ? reserve : defaults.ReserveBatteryPercent,
+            await GetPositiveDoubleSettingAsync(db, SettingKeys.AssessmentInspectionMinutesPerTower, defaults.InspectionMinutesPerTower, ct),
+            await GetPositiveIntSettingAsync(db, SettingKeys.AssessmentMaxSplitFlights, defaults.MaxSplitFlights, ct),
+            await GetPositiveDoubleSettingAsync(db, SettingKeys.AssessmentFallbackTowerSpacingKm, defaults.FallbackTowerSpacingKm, ct));
     }
 
     public static bool IsActive(string? status) =>

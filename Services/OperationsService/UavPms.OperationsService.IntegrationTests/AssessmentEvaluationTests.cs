@@ -25,7 +25,7 @@ public class AssessmentEvaluationTests
     private static DateTime Start => DateTime.UtcNow.AddHours(1);
 
     [Fact]
-    public async Task Evaluate_ByAdmin_CandidateScopeComesFromCandidateRows_AndInactiveStaffGetReasons()
+    public async Task Evaluate_ByAdmin_OnlyActiveVerifiedStaffInRegionBecomeCandidates()
     {
         if (!_pg.Available) return;
 
@@ -54,16 +54,12 @@ public class AssessmentEvaluationTests
         {
             var candidates = await db.PreMissionAssessmentPersonnel.Where(p => p.AssessmentId == assessment.Id).ToListAsync();
 
-            // BR-18: the evaluating admin's role does not put an out-of-scope field user in scope.
-            var outsider = candidates.Single(p => p.UserId == outsiderId);
-            outsider.IsEligible.Should().BeFalse();
-            outsider.ReasonCode.Should().Be("OUTSIDE_MANAGEMENT_SCOPE");
+            // MF01 không đưa người ngoài vùng hoặc chưa hoạt động/xác thực vào danh sách ứng viên.
+            candidates.Should().NotContain(p => p.UserId == outsiderId);
 
             candidates.Single(p => p.UserId == site.InspectorId).IsEligible.Should().BeTrue();
 
-            // BR-18 / #19: inactive or unverified staff of the region are listed with USER_INACTIVE.
-            candidates.Single(p => p.UserId == inactiveId).ReasonCode.Should().Be("USER_INACTIVE");
-            candidates.Single(p => p.UserId == unverifiedId).ReasonCode.Should().Be("USER_INACTIVE");
+            candidates.Should().NotContain(p => p.UserId == inactiveId || p.UserId == unverifiedId);
 
             // The admin and the manager are never candidates.
             candidates.Should().NotContain(p => p.UserId == adminId || p.UserId == site.ManagerId);
@@ -80,17 +76,17 @@ public class AssessmentEvaluationTests
         await using (var db = _pg.CreateContext())
         {
             site = await SeedSiteAsync(db);
-            validDrone = await AddDroneAsync(db, site.Tag, "OK", inspections: ValidPassed());
+            validDrone = await AddDroneAsync(db, site.Tag, "OK", regionId: site.RegionId, inspections: ValidPassed());
             // #2: an older Passed inspection is still valid, but a newer one Failed.
-            newerFailedDrone = await AddDroneAsync(db, site.Tag, "FAILED", inspections: new[]
+            newerFailedDrone = await AddDroneAsync(db, site.Tag, "FAILED", regionId: site.RegionId, inspections: new[]
             {
                 ValidPassed(daysAgo: 2),
                 (DroneTechnicalInspectionStatus.Failed, TechnicalHealth.Critical, DateTime.UtcNow.AddHours(-2), DateTime.UtcNow.AddDays(7))
             });
             // #10: inspected months ago, stored health still Healthy.
-            expiredDrone = await AddDroneAsync(db, site.Tag, "OLD", inspections:
+            expiredDrone = await AddDroneAsync(db, site.Tag, "OLD", regionId: site.RegionId, inspections:
                 (DroneTechnicalInspectionStatus.Passed, TechnicalHealth.Healthy, DateTime.UtcNow.AddDays(-90), DateTime.UtcNow.AddDays(-83)));
-            neverInspectedDrone = await AddDroneAsync(db, site.Tag, "NEW");
+            neverInspectedDrone = await AddDroneAsync(db, site.Tag, "NEW", regionId: site.RegionId);
         }
 
         var manager = Current(site.ManagerId, UserRoles.Manager);
@@ -137,11 +133,11 @@ public class AssessmentEvaluationTests
         {
             // 3 towers 0.135° of latitude apart: a corridor of ~30 km.
             site = await SeedSiteAsync(db, towerCount: 3, spacingDeg: 0.135);
-            oneFlight = await AddDroneAsync(db, site.Tag, "LONG", enduranceMinutes: 120, rangeKm: 40, inspections: ValidPassed());
-            split = await AddDroneAsync(db, site.Tag, "SPLIT", enduranceMinutes: 120, rangeKm: 12, inspections: ValidPassed());   // range: 3 flights
-            tooShort = await AddDroneAsync(db, site.Tag, "SHORT", enduranceMinutes: 120, rangeKm: 5, inspections: ValidPassed()); // range: 6 flights
-            noEndurance = await AddDroneAsync(db, site.Tag, "ZERO", enduranceMinutes: 0, rangeKm: 40, inspections: ValidPassed());
-            maintenance = await AddDroneAsync(db, site.Tag, "MAINT", status: DroneOperationalStatus.Maintenance, enduranceMinutes: 120, rangeKm: 40, inspections: ValidPassed());
+            oneFlight = await AddDroneAsync(db, site.Tag, "LONG", regionId: site.RegionId, enduranceMinutes: 120, rangeKm: 40, inspections: ValidPassed());
+            split = await AddDroneAsync(db, site.Tag, "SPLIT", regionId: site.RegionId, enduranceMinutes: 120, rangeKm: 12, inspections: ValidPassed());   // range: 3 flights
+            tooShort = await AddDroneAsync(db, site.Tag, "SHORT", regionId: site.RegionId, enduranceMinutes: 120, rangeKm: 5, inspections: ValidPassed()); // range: 6 flights
+            noEndurance = await AddDroneAsync(db, site.Tag, "ZERO", regionId: site.RegionId, enduranceMinutes: 0, rangeKm: 40, inspections: ValidPassed());
+            maintenance = await AddDroneAsync(db, site.Tag, "MAINT", regionId: site.RegionId, status: DroneOperationalStatus.Maintenance, enduranceMinutes: 120, rangeKm: 40, inspections: ValidPassed());
         }
 
         var manager = Current(site.ManagerId, UserRoles.Manager);
@@ -347,7 +343,7 @@ public class AssessmentEvaluationTests
         await using (var db = _pg.CreateContext())
         {
             site = await SeedSiteAsync(db);
-            droneId = await AddDroneAsync(db, site.Tag, "RR", inspections: ValidPassed());
+            droneId = await AddDroneAsync(db, site.Tag, "RR", regionId: site.RegionId, inspections: ValidPassed());
         }
 
         var manager = Current(site.ManagerId, UserRoles.Manager);
@@ -450,7 +446,7 @@ public class AssessmentEvaluationTests
     }
 
     [Fact]
-    public async Task WriteActions_RequireCurrentRegionScope_ReadsStayOpenToFieldStaff()
+    public async Task WriteActions_RequireCurrentRegionScope_FieldStaffReadOnlyInRegion()
     {
         if (!_pg.Available) return;
 
@@ -473,9 +469,12 @@ public class AssessmentEvaluationTests
             var cancel = () => service.CancelAsync(assessmentId, null, CancellationToken.None);
             await cancel.Should().ThrowAsync<ForbiddenException>().WithMessage("REGION_MANAGEMENT_SCOPE_REQUIRED");
 
-            (await service.GetAsync(assessmentId, CancellationToken.None)).Id.Should().Be(assessmentId);
+            // BD-07 thay kỳ vọng cũ: người tạo đã mất vùng cũng không còn đọc được.
+            var read = () => service.GetAsync(assessmentId, CancellationToken.None);
+            await read.Should().ThrowAsync<ForbiddenException>().WithMessage("ASSESSMENT_ACCESS_DENIED");
         }
 
+        // BD-07: Technician/Inspector có vùng được ĐỌC Pre-Mission nhưng không được ghi.
         var technician = Current(site.TechnicianId, UserRoles.Technician);
         await using (var db = _pg.CreateContext(technician))
         {

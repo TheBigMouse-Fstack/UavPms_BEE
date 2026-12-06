@@ -32,9 +32,14 @@ public interface IPreMissionAssessmentService
     Task<PreMissionAssessment> GetAsync(Guid id, CancellationToken ct);
     Task<IReadOnlyList<PreMissionAssessment>> ListAsync(CancellationToken ct);
     Task<IReadOnlyList<PreMissionAssessment>> ListAsync(string? status, CancellationToken ct);
+    /// <summary>Danh sách có tìm kiếm theo mã PMA, vùng, nhiệm vụ, cột điện hoặc Manager (lọc trong SQL trước khi giới hạn 100).</summary>
+    Task<IReadOnlyList<PreMissionAssessment>> ListAsync(string? status, string? search, CancellationToken ct);
     Task<PreMissionAssessment> EvaluateAsync(Guid id, CancellationToken ct);
     Task<Mission> CreateMissionFromAssessmentAsync(CreateMissionFromAssessmentRequest request, CancellationToken ct);
     Task<Mission> CreateMissionAsync(Guid assessmentId, string title, Guid inspectorId, Guid droneId, CancellationToken ct);
+    Task<DraftMissionDto> GetDraftMissionAsync(Guid missionId, CancellationToken ct);
+    Task<DraftMissionDto> UpdateDraftMissionAsync(Guid missionId, UpdateDraftMissionRequest request, CancellationToken ct);
+    Task<Mission> DispatchDraftMissionAsync(Guid missionId, DispatchDraftMissionRequest? request, CancellationToken ct);
     Task<PreMissionAssessment> MarkCompletedAsync(Guid assessmentId, Guid? missionId, CancellationToken ct);
     Task<PreMissionAssessment> CancelAsync(Guid id, string? reason, CancellationToken ct);
 }

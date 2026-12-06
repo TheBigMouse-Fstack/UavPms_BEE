@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using NetTopologySuite.Geometries;
 using UavPms.Shared.Contracts.Events;
 using UavPms.Shared.Contracts.Interfaces;
+using UavPms.Shared.Contracts.Media;
 using UavPms.AIInspectionService.Application.Common.Utilities;
 using UavPms.AIInspectionService.Application.Common.Exceptions;
 using UavPms.AIInspectionService.Application.Interfaces;
@@ -36,6 +37,8 @@ public class ProcessAiAnalysisResultCommandHandler
     private readonly ILogger<ProcessAiAnalysisResultCommandHandler> _logger;
     private readonly ISystemSettingService _systemSettingService;
     private readonly IGenericRepository<EmergencyAlert>? _alertRepo;
+    private readonly IMissionTowerLocator? _towerLocator;
+    private readonly IFrameGpsReader? _frameGpsReader;
 
     /// <summary>SystemSettings key prefix mapping a raw model label to a DefectCategory code, e.g. "AiLabel:bird_nest".</summary>
     public const string ModelLabelSettingPrefix = "AiLabel:";
@@ -51,7 +54,9 @@ public class ProcessAiAnalysisResultCommandHandler
         IGenericRepository<OutboxMessage> outboxRepository,
         ILogger<ProcessAiAnalysisResultCommandHandler> logger,
         ISystemSettingService systemSettingService,
-        IGenericRepository<EmergencyAlert>? alertRepo = null)
+        IGenericRepository<EmergencyAlert>? alertRepo = null,
+        IMissionTowerLocator? towerLocator = null,
+        IFrameGpsReader? frameGpsReader = null)
     {
         _systemSettingService = systemSettingService;
         _runRepo = runRepo;
@@ -64,6 +69,8 @@ public class ProcessAiAnalysisResultCommandHandler
         _outboxRepository = outboxRepository;
         _logger = logger;
         _alertRepo = alertRepo;
+        _towerLocator = towerLocator;
+        _frameGpsReader = frameGpsReader;
     }
 
     public async Task<AiAnalysisCallbackResponseDto> Handle(
@@ -127,7 +134,6 @@ public class ProcessAiAnalysisResultCommandHandler
             throw new BusinessRuleException("AI analysis must be Queued or Processing before reaching a terminal state.");
 
         var savedDetections = 0;
-        var createdAlerts = 0;
         var eventsToPublish = new List<object>();
 
         try
@@ -149,6 +155,7 @@ public class ProcessAiAnalysisResultCommandHandler
                 var labelMap = detections.Count == 0
                     ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                     : await LoadModelLabelMapAsync(cancellationToken);
+                var frameGpsByUrl = new Dictionary<string, FrameGps?>(StringComparer.Ordinal);
 
                 foreach (var detection in detections)
                 {
@@ -187,6 +194,28 @@ public class ProcessAiAnalysisResultCommandHandler
                             ? Math.Round(detection.TimestampMs.Value / 1000d, 3)
                             : null);
 
+                    // Lỗi không kèm GPS: video tra lộ trình GPS (phụ đề DJI) theo thời điểm frame, ảnh lấy vị trí chụp của ảnh
+                    // (EXIF / vị trí gửi kèm lúc upload); rồi gắn cột mục tiêu gần nhất nếu ảnh chưa có cột.
+                    var location = ToPoint(detection.Gps)
+                        ?? FrameLocation(media.GpsTrackJson, frameTime)
+                        ?? ImageLocation(media);
+                    if (location == null && media.MediaType == "Video" &&
+                        !string.IsNullOrWhiteSpace(detection.ImageUrl) && _frameGpsReader != null)
+                    {
+                        if (!frameGpsByUrl.TryGetValue(detection.ImageUrl, out var frameGps))
+                        {
+                            frameGps = await _frameGpsReader.ReadAsync(detection.ImageUrl, cancellationToken);
+                            frameGpsByUrl[detection.ImageUrl] = frameGps;
+                        }
+                        if (frameGps != null && double.IsFinite(frameGps.Latitude) && double.IsFinite(frameGps.Longitude) &&
+                            Math.Abs(frameGps.Latitude) <= 90 && Math.Abs(frameGps.Longitude) <= 180)
+                        {
+                            location = Wgs84Factory.CreatePoint(new Coordinate(frameGps.Longitude, frameGps.Latitude));
+                        }
+                    }
+                    var towerId = ResolveTowerId(detection.TowerId, media.TowerId)
+                        ?? await NearestMissionTowerAsync(media.MissionId, location, cancellationToken);
+
                     var anomaly = new DetectedAnomaly
                     {
                         Id = Guid.NewGuid(),
@@ -203,8 +232,8 @@ public class ProcessAiAnalysisResultCommandHandler
                         CropUrl = string.IsNullOrWhiteSpace(detection.CropUrl)
                             ? null
                             : detection.CropUrl.Trim(),
-                        Location = ToPoint(detection.Gps),
-                        TowerId = ResolveTowerId(detection.TowerId, media.TowerId),
+                        Location = location,
+                        TowerId = towerId,
                         ConfidenceScore = Math.Round(detection.Confidence, 3),
                         ValidationStatus = DetectedAnomaly.StatusInReview,
                         AnalystNotes = string.Empty,
@@ -234,7 +263,8 @@ public class ProcessAiAnalysisResultCommandHandler
 
                     // Cloud result replaces awaiting-review results from earlier runs of the same defect:
                     // same media and category, nearby frame and overlapping box (IoU >= 0.5), see DetectionMatcher.
-                    var inheritedOpenAlert = false;
+                    // Chỉ chuyển một cảnh báo legacy đang Open sang defect mới để không nhân bản cảnh báo cũ.
+                    var movedOpenAlert = false;
                     foreach (var prior in matchingPriors)
                     {
                         prior.SupersededById = anomaly.Id;
@@ -254,16 +284,12 @@ public class ProcessAiAnalysisResultCommandHandler
                             {
                                 foreach (var priorAlert in priorAlerts)
                                 {
-                                    if (!inheritedOpenAlert && priorAlert.Status == "Open")
+                                    if (!movedOpenAlert && priorAlert.Status == "Open")
                                     {
                                         priorAlert.AnomalyId = anomaly.Id;
                                         priorAlert.UpdatedAt = DateTime.UtcNow;
                                         await _alertRepo.UpdateAsync(priorAlert);
-                                        inheritedOpenAlert = true;
-                                    }
-                                    else if (priorAlert.Status is "Acknowledged" or "Resolved")
-                                    {
-                                        inheritedOpenAlert = true;
+                                        movedOpenAlert = true;
                                     }
                                 }
                             }
@@ -291,32 +317,7 @@ public class ProcessAiAnalysisResultCommandHandler
 
                     var resolvedSeverity = evaluation?.Severity ?? (isEmergency ? "Critical" : "Medium");
 
-                    if (isEmergency && !inheritedOpenAlert)
-                    {
-                        if (_alertRepo != null)
-                        {
-                            var existingAlerts = await _alertRepo.FindAsync(
-                                a => a.AnomalyId == anomaly.Id && a.Status == "Open" && !a.IsDeleted);
-                            if (existingAlerts == null || !existingAlerts.Any())
-                            {
-                                var now = DateTime.UtcNow;
-                                await _alertRepo.AddAsync(new EmergencyAlert
-                                {
-                                    Id = Guid.NewGuid(),
-                                    AnomalyId = anomaly.Id,
-                                    Status = "Open",
-                                    Priority = "Critical",
-                                    TriggeredAt = anomaly.CreatedAt,
-                                    ReceivedAt = now,
-                                    Notes = string.IsNullOrWhiteSpace(anomaly.AnalystNotes)
-                                        ? $"Auto-generated from AI detection: {category.CategoryName} (confidence: {detection.Confidence:P1}, severity: {resolvedSeverity})"
-                                        : anomaly.AnalystNotes,
-                                    CreatedAt = now
-                                });
-                            }
-                        }
-                        createdAlerts++;
-                    }
+                    // Spec §2 / FR-013: không sinh EmergencyAlert legacy mới; cảnh báo cũ (nếu có) đã được chuyển sang defect mới ở trên.
 
                     await QueueEventAsync(new AiDetectionCompletedEvent
                     {
@@ -389,7 +390,7 @@ public class ProcessAiAnalysisResultCommandHandler
                     MediaType = media.MediaType,
                     Status = run.Status.ToString(),
                     SavedDetections = savedDetections,
-                    CreatedAlerts = createdAlerts,
+                    CreatedAlerts = 0, // cảnh báo legacy không còn được tạo (FR-013); giữ trường cho tương thích hợp đồng
                     ErrorCode = request.ErrorCode,
                     ErrorMessage = request.ErrorMessage,
                     CreatedAt = run.CreatedAt,
@@ -413,7 +414,7 @@ public class ProcessAiAnalysisResultCommandHandler
             RequestId = request.RequestId,
             Status = run.Status.ToString(),
             SavedDetections = savedDetections,
-            CreatedAlerts = createdAlerts,
+            CreatedAlerts = 0, // cảnh báo legacy không còn được tạo (FR-013); giữ trường cho tương thích hợp đồng
             ProcessedAt = DateTime.UtcNow
         };
     }
@@ -423,6 +424,32 @@ public class ProcessAiAnalysisResultCommandHandler
     {
         if (gps?.Lat is not double lat || gps.Lng is not double lng) return null;
         return Wgs84Factory.CreatePoint(new Coordinate(lng, lat));
+    }
+
+    /// <summary>Vị trí của frame trong lộ trình GPS video; null khi không có lộ trình hoặc frame xa mọi điểm GPS.</summary>
+    private static Point? FrameLocation(string? gpsTrackJson, double? frameSeconds)
+    {
+        if (frameSeconds is not double seconds
+            || !VideoGpsTrack.TryLocate(gpsTrackJson, seconds, out var latitude, out var longitude))
+            return null;
+        return Wgs84Factory.CreatePoint(new Coordinate(longitude, latitude));
+    }
+
+    /// <summary>Vị trí chụp của ảnh (video đi qua nhiều cột nên không dùng một điểm cho cả video).</summary>
+    private static Point? ImageLocation(InspectionMedia media)
+    {
+        if (media.MediaType == "Video" || media.CaptureLocation is not { IsEmpty: false } capture)
+            return null;
+        var point = capture as Point ?? capture.Centroid;
+        return Wgs84Factory.CreatePoint(new Coordinate(point.X, point.Y));
+    }
+
+    /// <summary>Cột mục tiêu gần nhất của nhiệm vụ theo vị trí lỗi (cùng quy tắc với ảnh EXIF); không có vị trí thì để Analyst gắn tay.</summary>
+    private async Task<Guid?> NearestMissionTowerAsync(Guid missionId, Point? location, CancellationToken cancellationToken)
+    {
+        if (location == null || _towerLocator == null)
+            return null;
+        return await _towerLocator.NearestTowerAsync(missionId, location.Y, location.X, cancellationToken);
     }
 
     /// <summary>The worker may report a tower id; it must be a Guid, otherwise fall back to the media tower.</summary>

@@ -1,6 +1,7 @@
 using MediatR;
 using UavPms.OperationsService.Application.Common.Exceptions;
 using UavPms.OperationsService.Application.Features.Missions.DTOs;
+using UavPms.OperationsService.Application.Features.Assessments;
 using UavPms.OperationsService.Domain.Interfaces.Repositories;
 using UavPms.OperationsService.Domain.Interfaces.Services;
 using UavPms.Shared.Contracts.Constants;
@@ -21,8 +22,7 @@ public class GetMissionDetailsQueryHandler : IRequestHandler<GetMissionDetailsQu
     
     public async Task<MissionDto> Handle(GetMissionDetailsQuery request, CancellationToken cancellationToken)
     {
-        if (_current is { IsAuthenticated: true } && !await _missionRepository.UserCanAccessAsync(request.Id, _current.UserId,
-                _current.Roles.Contains(UserRoles.SystemAdmin, StringComparer.OrdinalIgnoreCase), cancellationToken))
+        if (_current is { IsAuthenticated: true } && !await _missionRepository.CurrentUserCanViewAsync(request.Id, cancellationToken))
             throw new ForbiddenException("MISSION_ACCESS_DENIED");
         var mission = await _missionRepository.GetMissionDetailsByIdAsync(request.Id);
         if (mission  == null)
@@ -35,6 +35,10 @@ public class GetMissionDetailsQueryHandler : IRequestHandler<GetMissionDetailsQu
             Id = mission.Id,
             MissionCode = mission.MissionCode,
             Title = mission.Title,
+            PreMissionAssessmentId = mission.PreMissionAssessmentId,
+            PreMissionAssessmentCode = mission.PreMissionAssessmentId is Guid assessmentId
+                ? AssessmentMappingExtensions.AssessmentCode(assessmentId)
+                : null,
             RouteData = string.Empty,
             AssignedToUserId = mission.PrimaryInspectorId() ?? Guid.Empty,
             AssignedToEmail = mission.PrimaryInspector()?.Email ?? string.Empty,

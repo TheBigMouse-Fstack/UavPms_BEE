@@ -1,0 +1,43 @@
+# BE ↔ FE Contract Handoff
+
+> ≤ 50 dòng: chỉ **trạng thái hiện tại + delta còn mở**. Lịch sử bàn giao cũ: `git log -p docs/contracts/HANDOFF.md`.
+> REST: `openapi.json` + `api-index.md` · Quyền: `rbac-matrix.md` · Realtime: `realtime-events.md` · Spec: `docs/MASTER_SYSTEM_SPEC.md` v2.2.
+
+## Trạng thái (2026-12-06)
+
+| Mục | Hiện trạng |
+|---|---|
+| Spec | `MASTER_SYSTEM_SPEC.md` (v2.2 + **V3 đã chốt `2026-12-06`** — supersede `FR-012..015`, bổ sung `FR-008` của `BE-REQ-005`) + `constitution.md` **v3.0 đã áp** |
+| Branch BE | `spec/v3-scope` (BE-REQ-201 đã triển khai & kiểm Gate 5; migration `AddTransmissionLinesAndSpans` chờ apply qua GitHub Actions); code nền tại `feat/pr1-drone-bist-premission` |
+| OpenAPI | `openapi.json` cập nhật **2026-12-06** (OperationsService Swashbuckle cho `BE-REQ-201`, giữ các service khác) |
+| Contract index | `api-index.md` sinh bởi `node scripts/sync/generate-api-index.mjs` — 12 cảnh báo route trùng/legacy (W-01..W-12) |
+| File đồng bộ sang FE | `.specify/memory/constitution.md`, `docs/MASTER_SYSTEM_SPEC.md`, `docs/contracts/{openapi.json,api-index.md,rbac-matrix.md,realtime-events.md,HANDOFF.md}` |
+
+## Delta còn mở
+
+| ID | Bên | Delta | Việc cần làm |
+|---|---|---|---|
+| D-12 | FE | Export 2026-12-06 lộ lệch schema: `CreateAssessmentRequest`/`ReEvaluateAssessmentRequest` bỏ `droneIds` (ReEvaluate thêm `maxDronesLimit, plannedStart, plannedEnd`); `CreateMissionFromAssessmentRequest` thêm `saveAsDraft`; `Create/UpdateRegionRequest` thêm `code, name, resolvedName`; `GET /maintenance/tickets` thêm `search`; mới: `PUT /maintenance/tickets/{id}/due-date`, `GET|PUT /missions/{id}/draft`, `POST /missions/{id}/dispatch` | FE đối chiếu model/service với `openapi.json` |
+| D-02 | BE+FE | Telemetry: FE nối **thẳng** MQTT broker qua WSS (không qua BE/SignalR); BE còn `/hubs/telemetry` | **Đã chốt (demo):** giữ luồng WSS **nếu** broker ACL chỉ cho đọc topic `drone/{droneCode}/telemetry` của mission user được xem; nếu broker không giới hạn được → chuyển qua BE bridge. **Chưa gỡ** `TelemetryHub` + route Ocelot tới khi kiểm thử xong |
+| SEC-01 | FE+Ops | Credential broker đang commit trong FE `src/environments/environment.ts` | Xoay credential cũ; dùng token ngắn hạn cấp theo user/mission. Biến build FE **không** giấu được secret |
+| D-03 | BE+FE | `DroneTelemetryDto` `snake_case` (W-11) vi phạm C-05 | Đổi `camelCase` cùng đợt D-02 |
+| D-04 | BE | Phân trang `pageIndex` ở `/anomalies`, `/anomalies/pending`, `/maintenance/tickets` (W-12) | Chuẩn `page`/`pageSize` 1-based; giữ alias tới khi FE đổi |
+| D-05 | BE | 153/162 op thiếu response schema; 162/162 thiếu đủ `[ProducesResponseType]` 400/401/403/404 | **Đã chốt:** bổ sung dần khi sửa endpoint (luật `be-api-contract`) |
+| D-06 | FE | Route legacy W-01..W-10 (UAV inspection, detections, upload, notifications/history, consume, reassign không `{assignmentId}`, method alias) | FE chỉ gọi route chuẩn trong `api-index.md`; BE gỡ legacy khi FE xác nhận |
+| D-07 | BE | `SystemAdmin` nhận `403 TICKET_WORK_REQUIRES_TECHNICIAN` ở start, gửi nghiệm thu, proof, materials | **Đã chốt:** giữ 403 (ngoại lệ C-02, `rbac-matrix.md` R2) — constitution/spec đã áp 2026-12-06. |
+| D-08 | BE | FR-006 khóa mission sau dispatch; FR-012 AI upload chưa đọc EXIF; HC-04 bằng chứng NFR telemetry ≤10 s / offline >30 s | Theo `specs/RTM.md` |
+| D-09 | BE | DB còn `EmergencyAlerts`, `AlertEscalations`, `IncidentReports`, `InspectionSchedules`, `DroneTelemetry` (không ghi) | Migration drop qua GitHub Actions khi được duyệt (`ERD_v2_2_TARGET_SCHEMA.md`) |
+| D-10 | BE | Trước deploy: gán vùng cho user chưa có vùng; kiểm `Mission:CheckInGeofenceRadiusMeters` = 50 trên production | Checklist deploy |
+| D-13 | FE | V3 (`BE-REQ-201` đã xong pha `CODE`): Thêm `/lines*`, `/lines/{id}/towers/reorder`, `/spans[/{id}]` (`includeInactive`), mở rộng `/towers*` & `/gis/infrastructure` (`poleType→towerType`, `transmissionLineId` nullable DB/bắt buộc API V3, CSV 7 cột, `SpanCode` `<LineCode>:<From>-<To>`, bật lại không tự nối, sort `CreatedAt DESC,Id DESC` + `sortBy=sequenceOrder`); đọc ID ngoài vùng `404`, ghi sai vùng `403`, `409 RESOURCE_IN_ACTIVE_MISSION`/`LINE_HAS_TOWERS` | FE cập nhật model Angular & bản đồ MapLibre theo `openapi.json` + `api-index.md` sau khi BE merge |
+| D-14 | BE+FE | V3 (`BE-REQ-202`): Thêm nhóm `/projects` (chỉ Admin/Manager), thêm `projectId`/`projectCode`/`projectName` vào MF01 & Mission, kiểm giữ/nhả cột khi `Dispatch`, snapshot Span | **Đã chốt scope:** chờ lập spec `BE-REQ-202`; BE triển khai trước, FE nối sau khi có OpenAPI |
+| D-15 | BE+FE | V3 (`BE-REQ-203`): `DetectedAnomaly` thêm `targetAssetType` (`Tower\|Span`), `spanId`, `sourceTicketId`, `MediaId` nullable + bảng `AnomalyMedia`, mã `OTHER` (`SystemSettings` 0.6/1.0 & 7d/1d, bỏ qua gRPC), giữ `"Confirmed"` (UI `"Đã xác nhận"`); báo lỗi hiện trường theo `UserGeographicScopes` (không GPS/AI) | **Đã chốt (supersede `FR-012`/`FR-013`):** chờ lập spec `BE-REQ-203`; BE xuất OpenAPI, FE thêm luồng báo lỗi |
+| D-16 | BE+FE | V3 (`BE-REQ-204`): `POST /maintenance/tickets/{id}/materials` → **`410 Gone`** (giữ đọc `MaterialLogs`), giữ `POST /maintenance/tickets` tạo lại phiếu từ anomaly `Confirmed` chưa có phiếu mở; thêm `RootCause`/`CorrectiveAction`/`ExecutionMethod`/`ActualCompletedAt`/`VerificationNotes` & bảng rework | **Đã chốt (áp `C-02` v3.0, supersede `FR-014`):** chờ lập spec `BE-REQ-204`; BE cập nhật API, FE gỡ tab vật tư & cập nhật form |
+| D-17 | BE+FE | V3 (`BE-REQ-205`): Tách `aiProcessingStatus` vs `reviewStatus`; Analyst thao tác ở `InProgress\|Suspended\|Completed` (chặn `Cancelled`), cắt frame `<canvas>` (`Skipped`), lỗi Manual chốt `Confirmed`; `POST /missions/{id}/complete` bổ sung `FR-008` (cần >=1 media xong AI/thẩm định, không có media → `Cancel`) | **Đã chốt (bổ sung `FR-008`):** chờ lập spec `BE-REQ-205`; BE xuất OpenAPI, FE nối UI `Analyst` |
+| D-18 | BE+FE | V3 (`BE-REQ-206`): `/reports*` V3 chỉ `Manager` (trong vùng) + `SystemAdmin` (`Inspector`/`Analyst`/`Technician` → `403`); 2 PDF bất biến (Mission Audit Snapshot có version & Biên bản Nghiệm thu Ticket `Closed`); hoãn Excel/Tổng hợp | **Đã chốt (supersede `FR-015`):** chờ lập spec `BE-REQ-206`; BE triển khai snapshot, FE giới hạn menu & bỏ nút Excel |
+
+D-01 đóng 2026-12-06 (export lại). Quyết định Human Owner 2026-12-06: D-02, D-05, D-07, SEC-01. Đồng bộ FE: branch riêng, đúng pha SDD, trộn có chọn lọc (không ghi đè cả bộ).
+
+## Quy ước ghi delta mới
+
+- 1 dòng / delta: `D-xx | Bên | Hành vi đổi (route, mã lỗi, event) | Việc bên kia làm`. Đóng delta = xóa dòng (git giữ lịch sử).
+- Đổi REST → xuất lại `openapi.json` + chạy generator trong cùng PR.

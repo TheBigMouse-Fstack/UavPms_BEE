@@ -10,6 +10,7 @@ using MediatR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using UavPms.AIInspectionService.Application.Common.Exceptions;
+using UavPms.AIInspectionService.Application.Common.Security;
 using UavPms.AIInspectionService.Application.Features.AIAnalysis.Queries.GetMissionAiDetections;
 using UavPms.AIInspectionService.Domain.Contracts;
 using UavPms.AIInspectionService.Domain.Entities;
@@ -34,6 +35,7 @@ public sealed class UploadStandaloneAnalysisCommandHandler
     private readonly IFileStorageService _fileStorageService;
     private readonly IEventPublisher _eventPublisher;
     private readonly ICurrentUserServices _currentUser;
+    private readonly IMissionAccessPolicy _accessPolicy;
     private readonly IUnitOfWork _unitOfWork;
     private readonly ILogger<UploadStandaloneAnalysisCommandHandler> _logger;
 
@@ -46,6 +48,7 @@ public sealed class UploadStandaloneAnalysisCommandHandler
         IFileStorageService fileStorageService,
         IEventPublisher eventPublisher,
         ICurrentUserServices currentUser,
+        IMissionAccessPolicy accessPolicy,
         IUnitOfWork unitOfWork,
         ILogger<UploadStandaloneAnalysisCommandHandler> logger,
         IGenericRepository<OutboxMessage>? outboxRepository = null)
@@ -57,6 +60,7 @@ public sealed class UploadStandaloneAnalysisCommandHandler
         _fileStorageService = fileStorageService;
         _eventPublisher = eventPublisher;
         _currentUser = currentUser;
+        _accessPolicy = accessPolicy;
         _unitOfWork = unitOfWork;
         _logger = logger;
         _outboxRepository = outboxRepository;
@@ -66,6 +70,12 @@ public sealed class UploadStandaloneAnalysisCommandHandler
         UploadStandaloneAnalysisCommand request,
         CancellationToken cancellationToken)
     {
+        // Standalone upload đã bỏ (FE gỡ màn hình): mọi ảnh/video phải thuộc một nhiệm vụ, không tạo nhiệm vụ STD- thay thế.
+        if (!request.MissionId.HasValue || request.MissionId.Value == Guid.Empty)
+        {
+            throw new BusinessRuleException("MISSION_REQUIRED", "A valid missionId is required to upload inspection media.");
+        }
+
         var validFiles = (request.Files ?? Array.Empty<UploadedFileInput>())
             .Where(f => f != null && f.Stream != null && f.Length > 0 && !string.IsNullOrWhiteSpace(f.FileName))
             .ToList();
@@ -85,7 +95,17 @@ public sealed class UploadStandaloneAnalysisCommandHandler
         }
 
         var currentUserId = _currentUser.UserId;
-        var mission = await ResolveMissionAsync(request.MissionId, currentUserId, request.Notes, cancellationToken);
+        var mission = await _missionRepository.GetByIdAsync(request.MissionId.Value, false, cancellationToken);
+        if (mission == null || mission.IsDeleted)
+        {
+            throw new NotFoundException(nameof(Mission), request.MissionId.Value);
+        }
+
+        // Inspector/Analyst được giao + có vùng, hoặc SystemAdmin; Manager không upload.
+        if (!await _accessPolicy.CanUploadAsync(mission))
+        {
+            throw new ForbiddenException("UPLOAD_NOT_ALLOWED");
+        }
 
         var parsedAnalysisType = Enum.TryParse<AnalysisType>(request.AnalysisType, true, out var parsed)
             ? parsed
@@ -240,66 +260,6 @@ public sealed class UploadStandaloneAnalysisCommandHandler
             Runs = createdRuns,
             Detections = Array.Empty<MissionAiDetectionDto>()
         };
-    }
-
-    private async Task<Mission> ResolveMissionAsync(
-        Guid? requestedMissionId,
-        Guid currentUserId,
-        string? notes,
-        CancellationToken ct)
-    {
-        if (requestedMissionId.HasValue && requestedMissionId.Value != Guid.Empty)
-        {
-            var specifiedMission = await _missionRepository.GetByIdAsync(requestedMissionId.Value, false, ct);
-            if (specifiedMission == null || specifiedMission.IsDeleted)
-            {
-                throw new NotFoundException(nameof(Mission), requestedMissionId.Value);
-            }
-            return specifiedMission;
-        }
-
-        if (currentUserId != Guid.Empty)
-        {
-            var userMissions = await _missionRepository.FindAsync(m => m.ManagerId == currentUserId && !m.IsDeleted);
-            var latestUserMission = userMissions?
-                .OrderByDescending(m => m.CreatedAt)
-                .FirstOrDefault();
-            if (latestUserMission != null)
-            {
-                return latestUserMission;
-            }
-        }
-
-        var allMissions = await _missionRepository.GetAllAsync();
-        var latestMission = allMissions?
-            .Where(m => !m.IsDeleted)
-            .OrderByDescending(m => m.CreatedAt)
-            .FirstOrDefault();
-        if (latestMission != null)
-        {
-            return latestMission;
-        }
-
-        if (currentUserId == Guid.Empty)
-        {
-            throw new BusinessRuleException("MISSION_REQUIRED", "A valid missionId is required to upload inspection media.");
-        }
-
-        var now = DateTime.UtcNow;
-        var adHocMission = new Mission
-        {
-            Id = Guid.NewGuid(),
-            MissionCode = $"STD-{now:yyyyMMdd}-{RandomNumberGenerator.GetInt32(1000, 10000)}",
-            Title = string.IsNullOrWhiteSpace(notes) ? "AI Analysis Upload" : notes.Trim(),
-            ManagerId = currentUserId,
-            Status = "InProgress",
-            MissionType = "AdHoc",
-            StartedAt = now,
-            CreatedAt = now,
-            CreatedBy = currentUserId
-        };
-        await _missionRepository.AddAsync(adHocMission);
-        return adHocMission;
     }
 
     private static string DetermineMediaType(string? contentType, string fileName)

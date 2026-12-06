@@ -73,6 +73,7 @@ public static class DependencyInjection
         services.AddSingleton(sp =>
             new InspectionEvaluation.InspectionEvaluationClient(sp.GetRequiredService<GrpcChannel>()));
         services.AddScoped<IInspectionEvaluationClient, GrpcInspectionEvaluationClient>();
+        services.AddScoped<IMissionTowerLocator, MissionTowerLocator>();
         services.AddScoped<ISystemSettingService, SystemSettingService>();
 
         // Đăng ký Unit of Work và Generic Repository
@@ -89,7 +90,7 @@ public static class DependencyInjection
         services.AddHttpContextAccessor();
         services.AddScoped<ICurrentUserServices, CurrentUserServices>();
 
-        // Đăng ký các Dịch vụ OTP, Email (SendGrid) và Event Publisher
+        // Bộ nhớ đệm trong RAM
         services.AddMemoryCache();
 
 
@@ -103,6 +104,7 @@ public static class DependencyInjection
         {
             services.AddSingleton(_ => MinioFileStorageService.CreateClient(minio));
             services.AddScoped<IFileStorageService, MinioFileStorageService>();
+            services.AddScoped<IFrameGpsReader, MinioFrameGpsReader>();
         }
         else
         {

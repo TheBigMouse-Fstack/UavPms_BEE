@@ -10,13 +10,13 @@ using Microsoft.Extensions.Logging;
 using UavPms.NotificationService.API.Services;
 using UavPms.NotificationService.Infrastructure.Persistence;
 using UavPms.Shared.Contracts.Constants;
-using UavPms.Shared.Contracts.Events;
 
 namespace UavPms.NotificationService.API.Hubs;
 
 [Authorize]
 public class NotificationHub : Hub
 {
+    private const string ActiveAssignmentStatus = "Active";
     private readonly ILogger<NotificationHub> _logger;
     private readonly INotificationConnectionRegistry _connectionRegistry;
     private readonly IServiceScopeFactory? _scopeFactory;
@@ -64,15 +64,7 @@ public class NotificationHub : Hub
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         var userId = GetCurrentUserId();
-        if (userId != null)
-        {
-            _connectionRegistry.RemoveFromGroup(UserGroupName(userId.Value), Context.ConnectionId);
-        }
-
-        foreach (var role in Context.User?.FindAll(ClaimTypes.Role).Select(claim => claim.Value).Distinct() ?? Enumerable.Empty<string>())
-        {
-            _connectionRegistry.RemoveFromGroup(RoleGroupName(role), Context.ConnectionId);
-        }
+        _connectionRegistry.RemoveConnection(Context.ConnectionId);
 
         if (exception == null)
         {
@@ -101,7 +93,7 @@ public class NotificationHub : Hub
     {
         if (string.IsNullOrWhiteSpace(missionId) || !Guid.TryParse(missionId, out var missionGuid))
         {
-            return;
+            throw new HubException("Mission group is invalid.");
         }
 
         var userId = GetCurrentUserId();
@@ -110,30 +102,15 @@ public class NotificationHub : Hub
             _logger.LogWarning(
                 "Unauthenticated connection attempted to join mission group. ConnectionId={ConnectionId}",
                 Context.ConnectionId);
-            return;
+            throw new HubException("User identity is invalid.");
         }
 
-        var roles = Context.User?.FindAll(ClaimTypes.Role).Select(c => c.Value).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        var isGlobal = roles.Contains(UserRoles.SystemAdmin);
-        if (!isGlobal && _scopeFactory != null)
+        if (!HasRole(UserRoles.SystemAdmin) && !await CanJoinMissionAsync(missionGuid, userId.Value))
         {
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var hasAccess = await db.Missions.AnyAsync(m => m.Id == missionGuid && !m.IsDeleted && m.ManagerId == userId.Value)
-                || await db.MissionAssignments.AnyAsync(a => a.MissionId == missionGuid && a.UserId == userId.Value && a.Status == "Active" && !a.IsDeleted);
-
-            if (!hasAccess)
-            {
-                _logger.LogWarning(
-                    "Forbidden attempt to join mission group. UserId={UserId}, MissionId={MissionId}, ConnectionId={ConnectionId}",
-                    userId, missionId, Context.ConnectionId);
-                return;
-            }
+            throw new HubException("Mission access is denied.");
         }
 
-        var groupName = MissionGroupName(missionId);
+        var groupName = MissionGroupName(missionGuid.ToString("D"));
         await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
         _connectionRegistry.AddToGroup(groupName, Context.ConnectionId);
         _logger.LogInformation(
@@ -141,11 +118,28 @@ public class NotificationHub : Hub
             missionId, Context.ConnectionId);
     }
 
+    /// <summary>Manager phụ trách nhiệm vụ, hoặc thành viên được giao còn Active (Inspector / Analyst / Technician).</summary>
+    private async Task<bool> CanJoinMissionAsync(Guid missionId, Guid userId)
+    {
+        if (_scopeFactory == null)
+        {
+            return false;
+        }
+
+        var isManager = HasRole(UserRoles.Manager);
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        return await db.Missions.AnyAsync(mission => mission.Id == missionId && !mission.IsDeleted
+            && ((isManager && mission.ManagerId == userId)
+                || mission.Assignments.Any(assignment => assignment.UserId == userId
+                    && assignment.Status == ActiveAssignmentStatus && !assignment.IsDeleted)));
+    }
+
     public async Task LeaveMissionGroup(string missionId)
     {
-        if (!string.IsNullOrWhiteSpace(missionId))
+        if (Guid.TryParse(missionId, out var missionGuid))
         {
-            var groupName = MissionGroupName(missionId);
+            var groupName = MissionGroupName(missionGuid.ToString("D"));
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
             _connectionRegistry.RemoveFromGroup(groupName, Context.ConnectionId);
             _logger.LogInformation(
@@ -154,29 +148,20 @@ public class NotificationHub : Hub
         }
     }
 
-    public async Task SendMissionEvent(MissionLifecycleEventDto evt)
-    {
-        if (evt == null || string.IsNullOrWhiteSpace(evt.MissionId)) return;
-        var missionGroup = MissionGroupName(evt.MissionId);
-        await Clients.Group(missionGroup).SendAsync("MissionLifecycleEvent", evt);
-        if (!string.IsNullOrWhiteSpace(evt.Type))
-        {
-            await Clients.Group(missionGroup).SendAsync(evt.Type, evt);
-        }
-    }
-
-    public async Task BroadcastMissionLifecycle(MissionLifecycleEventDto evt)
-    {
-        await SendMissionEvent(evt);
-    }
-
     public static string AssessmentGroupName(string assessmentId) => $"assessment_{assessmentId}";
     public const string AssessmentsListGroupName = "assessments";
+    public static string AssessmentsRegionGroupName(Guid regionId) => $"assessments_region_{regionId:D}";
 
     public async Task JoinAssessmentGroup(string assessmentId)
     {
-        if (string.IsNullOrWhiteSpace(assessmentId)) return;
-        var groupName = AssessmentGroupName(assessmentId);
+        var assessmentGuid = RequireAssessmentAccess(assessmentId);
+        // Như REST: ngoài SystemAdmin, chỉ người có vùng của hồ sơ mới xem được hồ sơ đó.
+        if (!HasRole(UserRoles.SystemAdmin) && !await HasAssessmentRegionAsync(assessmentGuid))
+        {
+            throw new HubException("Assessment access is denied.");
+        }
+
+        var groupName = AssessmentGroupName(assessmentGuid.ToString("D"));
         await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
         _connectionRegistry.AddToGroup(groupName, Context.ConnectionId);
         _logger.LogInformation(
@@ -186,9 +171,9 @@ public class NotificationHub : Hub
 
     public async Task LeaveAssessmentGroup(string assessmentId)
     {
-        if (!string.IsNullOrWhiteSpace(assessmentId))
+        if (Guid.TryParse(assessmentId, out var assessmentGuid))
         {
-            var groupName = AssessmentGroupName(assessmentId);
+            var groupName = AssessmentGroupName(assessmentGuid.ToString("D"));
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
             _connectionRegistry.RemoveFromGroup(groupName, Context.ConnectionId);
             _logger.LogInformation(
@@ -197,10 +182,18 @@ public class NotificationHub : Hub
         }
     }
 
+    /// <summary>
+    /// Danh sách hồ sơ realtime: SystemAdmin vào nhóm toàn hệ thống "assessments"; Manager / Inspector vào nhóm của từng
+    /// vùng được gán (assessments_region_{regionId}) để không nhận hồ sơ vùng khác.
+    /// </summary>
     public async Task JoinAssessmentsListGroup()
     {
-        await Groups.AddToGroupAsync(Context.ConnectionId, AssessmentsListGroupName);
-        _connectionRegistry.AddToGroup(AssessmentsListGroupName, Context.ConnectionId);
+        RequireAssessmentAccess();
+        foreach (var groupName in await AssessmentListGroupsAsync())
+        {
+            await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
+            _connectionRegistry.AddToGroup(groupName, Context.ConnectionId);
+        }
         _logger.LogInformation(
             "Connection joined assessments list group. ConnectionId={ConnectionId}",
             Context.ConnectionId);
@@ -208,40 +201,149 @@ public class NotificationHub : Hub
 
     public async Task LeaveAssessmentsListGroup()
     {
-        await Groups.RemoveFromGroupAsync(Context.ConnectionId, AssessmentsListGroupName);
-        _connectionRegistry.RemoveFromGroup(AssessmentsListGroupName, Context.ConnectionId);
+        foreach (var groupName in await AssessmentListGroupsAsync())
+        {
+            await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
+            _connectionRegistry.RemoveFromGroup(groupName, Context.ConnectionId);
+        }
         _logger.LogInformation(
             "Connection left assessments list group. ConnectionId={ConnectionId}",
             Context.ConnectionId);
     }
 
-    public async Task SendAssessmentEvent(AssessmentRealtimeEventDto evt)
+    private async Task<IReadOnlyList<string>> AssessmentListGroupsAsync()
     {
-        if (evt == null || string.IsNullOrWhiteSpace(evt.AssessmentId)) return;
-        var assessmentGroup = AssessmentGroupName(evt.AssessmentId);
-        var listGroup = AssessmentsListGroupName;
-        var managerGroup = RoleGroupName(UserRoles.Manager);
-
-        await Clients.Group(assessmentGroup).SendAsync("AssessmentRealtimeEvent", evt);
-        await Clients.Group(listGroup).SendAsync("AssessmentRealtimeEvent", evt);
-        await Clients.Group(managerGroup).SendAsync("AssessmentRealtimeEvent", evt);
-
-        if (!string.IsNullOrWhiteSpace(evt.Type))
+        if (HasRole(UserRoles.SystemAdmin))
         {
-            await Clients.Group(assessmentGroup).SendAsync(evt.Type, evt);
-            await Clients.Group(listGroup).SendAsync(evt.Type, evt);
-            await Clients.Group(managerGroup).SendAsync(evt.Type, evt);
+            return new[] { AssessmentsListGroupName };
+        }
+
+        var userId = GetCurrentUserId();
+        if (userId == null || _scopeFactory == null)
+        {
+            return Array.Empty<string>();
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var regionIds = await db.UserGeographicScopes
+            .Where(s => s.UserId == userId.Value && !s.IsDeleted)
+            .Select(s => s.RegionId)
+            .Distinct()
+            .ToListAsync();
+        return regionIds.Select(AssessmentsRegionGroupName).ToList();
+    }
+
+    private async Task<bool> HasAssessmentRegionAsync(Guid assessmentId)
+    {
+        var userId = GetCurrentUserId();
+        if (userId == null || _scopeFactory == null)
+        {
+            return false;
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        return await db.PreMissionAssessments.AnyAsync(a => a.Id == assessmentId && !a.IsDeleted
+            && db.UserGeographicScopes.Any(s => s.UserId == userId.Value && s.RegionId == a.RegionId && !s.IsDeleted));
+    }
+
+    private Guid RequireAssessmentAccess(string assessmentId)
+    {
+        RequireAssessmentAccess();
+        if (!Guid.TryParse(assessmentId, out var assessmentGuid))
+        {
+            throw new HubException("Assessment group is invalid.");
+        }
+
+        return assessmentGuid;
+    }
+
+    private void RequireAssessmentAccess()
+    {
+        if (GetCurrentUserId() == null)
+        {
+            throw new HubException("User identity is invalid.");
+        }
+
+        if (!HasRole(UserRoles.SystemAdmin) && !HasRole(UserRoles.Manager) && !HasRole(UserRoles.Inspector))
+        {
+            throw new HubException("Assessment access is denied.");
         }
     }
 
-    public async Task BroadcastAssessmentEvent(AssessmentRealtimeEventDto evt)
+    public static string MaintenanceGroupName(string ticketId) => $"maintenance_{ticketId}";
+    public const string MaintenanceListGroupName = "maintenance";
+
+    /// <summary>
+    /// Màn chi tiết phiếu: chỉ SystemAdmin, Manager phụ trách hoặc Technician được giao của phiếu được nhận cập nhật.
+    /// </summary>
+    public async Task JoinMaintenanceGroup(string ticketId)
     {
-        await SendAssessmentEvent(evt);
+        if (!Guid.TryParse(ticketId, out var ticketGuid))
+        {
+            throw new HubException("Maintenance group is invalid.");
+        }
+
+        var userId = GetCurrentUserId() ?? throw new HubException("User identity is invalid.");
+        if (!HasRole(UserRoles.SystemAdmin) && !await IsTicketPartyAsync(ticketGuid, userId))
+        {
+            throw new HubException("Maintenance access is denied.");
+        }
+
+        var groupName = MaintenanceGroupName(ticketGuid.ToString("D"));
+        await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
+        _connectionRegistry.AddToGroup(groupName, Context.ConnectionId);
     }
 
-    public async Task BroadcastEvent(MissionLifecycleEventDto evt)
+    public async Task LeaveMaintenanceGroup(string ticketId)
     {
-        await SendMissionEvent(evt);
+        if (Guid.TryParse(ticketId, out var ticketGuid))
+        {
+            var groupName = MaintenanceGroupName(ticketGuid.ToString("D"));
+            await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
+            _connectionRegistry.RemoveFromGroup(groupName, Context.ConnectionId);
+        }
+    }
+
+    /// <summary>
+    /// Danh sách mọi phiếu chỉ cho SystemAdmin: sự kiện mang mã phiếu của mọi vùng. Manager / Technician nhận cập nhật
+    /// phiếu của mình qua nhóm user:{id}.
+    /// </summary>
+    public async Task JoinMaintenanceListGroup()
+    {
+        if (GetCurrentUserId() == null || !HasRole(UserRoles.SystemAdmin))
+        {
+            throw new HubException("Maintenance list access is denied.");
+        }
+
+        await Groups.AddToGroupAsync(Context.ConnectionId, MaintenanceListGroupName);
+        _connectionRegistry.AddToGroup(MaintenanceListGroupName, Context.ConnectionId);
+    }
+
+    public async Task LeaveMaintenanceListGroup()
+    {
+        await Groups.RemoveFromGroupAsync(Context.ConnectionId, MaintenanceListGroupName);
+        _connectionRegistry.RemoveFromGroup(MaintenanceListGroupName, Context.ConnectionId);
+    }
+
+    private async Task<bool> IsTicketPartyAsync(Guid ticketId, Guid userId)
+    {
+        if (_scopeFactory == null)
+        {
+            return false;
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        return await db.MaintenanceTickets.AnyAsync(ticket => ticket.Id == ticketId
+            && (ticket.ManagerId == userId || ticket.TechnicianId == userId));
+    }
+
+    private bool HasRole(string role)
+    {
+        return Context.User?.FindAll(ClaimTypes.Role)
+            .Any(claim => string.Equals(claim.Value, role, StringComparison.OrdinalIgnoreCase)) == true;
     }
 
     private Guid? GetCurrentUserId()

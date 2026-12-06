@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using UavPms.OperationsService.Domain.Enums;
 
 namespace UavPms.OperationsService.Application.Features.Assessments.DTOs;
@@ -9,11 +11,34 @@ public record CreateAssessmentRequest(
     IReadOnlyCollection<Guid> TowerIds,
     string? BoundaryWkt = null,
     string? IdempotencyKey = null,
-    int? RequiredInspectors = null,
-    int? RequiredAnalysts = null,
-    int? RequiredTechnicians = null,
+    int? InspectorCount = null,
+    int? AnalystCount = null,
+    int? TechnicianCount = null,
     int? MaxDronesLimit = null
-);
+)
+{
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; init; }
+    [JsonIgnore]
+    public bool HasLegacyDroneIds => ExtraFields?.Keys.Any(k => string.Equals(k, "droneIds", StringComparison.OrdinalIgnoreCase)) == true;
+}
+
+/// <summary>Body tùy chọn của re-evaluate: đổi lịch bay dự kiến và/hoặc số lượng nhân sự, UAV. Field không gửi thì giữ nguyên.</summary>
+public record ReEvaluateAssessmentRequest(
+    int? InspectorCount = null,
+    int? AnalystCount = null,
+    int? TechnicianCount = null,
+    int? MaxDronesLimit = null
+)
+{
+    public DateTime? PlannedStart { get; init; }
+    public DateTime? PlannedEnd { get; init; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; init; }
+    [JsonIgnore]
+    public bool HasLegacyDroneIds => ExtraFields?.Keys.Any(k => string.Equals(k, "droneIds", StringComparison.OrdinalIgnoreCase)) == true;
+}
 
 public record MissionPersonnelAssignmentRequest(
     Guid UserId,
@@ -36,7 +61,45 @@ public record CreateMissionFromAssessmentRequest(
     /// <summary>BR-31: when Pending Acceptance passes this time the manager is notified. Must be in the future and
     /// not after the planned start; omitted → now + Mission:ConfirmationDeadlineHours (24 h), capped at the planned start.</summary>
     DateTime? ConfirmationDeadline = null,
+    string? ManagerInstructions = null,
+    /// <summary>true: lưu nhiệm vụ ở Draft (chưa khóa lịch, chưa báo ai); gửi xác nhận sau qua POST /missions/{id}/dispatch.</summary>
+    bool SaveAsDraft = false
+);
+
+/// <summary>Sửa nhiệm vụ nháp: cùng trường như lúc tạo từ hồ sơ, trừ hồ sơ (nháp luôn gắn hồ sơ đã chọn).</summary>
+public record UpdateDraftMissionRequest(
+    string Title,
+    string? Description,
+    List<MissionPersonnelAssignmentRequest>? Personnel,
+    List<Guid>? DroneIds,
+    MissionPriority Priority = MissionPriority.Normal,
+    InspectionObjective Objective = InspectionObjective.PeriodicInspection,
+    IReadOnlyList<string>? PriorityDefects = null,
+    string? EmergencyReason = null,
+    bool IsImmediate = false,
+    DateTime? ConfirmationDeadline = null,
     string? ManagerInstructions = null
+);
+
+/// <summary>Gửi xác nhận nhiệm vụ nháp; hạn xác nhận bỏ trống thì dùng hạn đã lưu trong nháp hoặc mặc định.</summary>
+public record DispatchDraftMissionRequest(DateTime? ConfirmationDeadline = null);
+
+/// <summary>Nội dung nhiệm vụ nháp để mở lại màn hình sửa.</summary>
+public record DraftMissionDto(
+    Guid MissionId,
+    string MissionCode,
+    Guid AssessmentId,
+    string Title,
+    string? Description,
+    IReadOnlyList<MissionPersonnelAssignmentRequest> Personnel,
+    IReadOnlyList<Guid> DroneIds,
+    MissionPriority Priority,
+    InspectionObjective Objective,
+    IReadOnlyList<string> PriorityDefects,
+    string? EmergencyReason,
+    bool IsImmediate,
+    DateTime? ConfirmationDeadline,
+    string? ManagerInstructions
 );
 
 public record DroneMetricSubmitDto(
@@ -58,7 +121,10 @@ public record DroneInspectionSubmitRequest(
     List<DroneMetricSubmitDto>? Metrics = null,
     string? PolicyVersion = "v2.0",
     string? FlightControllerUid = null,
-    Guid? PreMissionAssessmentId = null
+    string? SourceType = null,
+    string? Conclusion = null,
+    /// <summary>BRL-04: hạng mục bắt buộc mà client chưa gửi; có phần tử thì phiếu không thể Passed/Healthy.</summary>
+    IReadOnlyList<string>? MissingMetricCodes = null
 );
 
 public record PostponeAssignmentRequest(
@@ -84,7 +150,7 @@ public record PreMissionAssessmentTowerDto(
     Guid TowerId,
     int Sequence,
     string? TowerCode,
-    string? PoleType
+    string? TowerType
 );
 
 public record PreMissionAssessmentPersonnelDto(
@@ -109,7 +175,7 @@ public record PreMissionAssessmentDroneDto(
     string TechnicalHealth,
     Guid? TechnicalInspectionId,
     string? ReasonCode,
-    double BatteryLevel,
+    double? BatteryLevel,
     string? Suitability = null,
     int? EstimatedFlightsNeeded = null,
     double? CoverageDistanceKm = null,
@@ -147,7 +213,11 @@ public record PreMissionAssessmentDto(
     AssessmentCheckResultDto Personnel,
     DateTime CreatedAt,
     DateTime? UpdatedAt,
-    string? ManagerName = null
+    string? ManagerName = null,
+    int InspectorCount = 1,
+    int AnalystCount = 1,
+    int TechnicianCount = 1,
+    int MaxDronesLimit = 1
 )
 {
     public Guid? CompletedMissionId => ConsumedByMissionId;
@@ -182,6 +252,8 @@ public record DroneTechnicalInspectionDto(
     DateTime StartedAt,
     DateTime? CompletedAt,
     DateTime? ValidUntil,
-    IReadOnlyList<DroneTechnicalMetricDto> Metrics
+    IReadOnlyList<DroneTechnicalMetricDto> Metrics,
+    string Readiness,
+    IReadOnlyList<string> MissingMetrics
 );
 

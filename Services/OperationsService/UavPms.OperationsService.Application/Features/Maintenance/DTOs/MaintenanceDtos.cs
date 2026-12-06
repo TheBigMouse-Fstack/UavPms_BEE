@@ -15,6 +15,9 @@ public class CreateMaintenanceTicketRequest
 public class UpdateTicketStatusRequest
 {
     public string Status { get; set; } = string.Empty;
+
+    /// <summary>Bắt buộc khi Manager trả phiếu PendingVerification về InProgress để làm lại (FR-014) và khi hủy phiếu.</summary>
+    public string? Reason { get; set; }
 }
 
 public class LogMaterialRequest
@@ -88,6 +91,11 @@ public class AssignTechnicianRequest
 {
     public Guid TechnicianId { get; set; }
     public DateTime? DueDate { get; set; }
+}
+
+public class ExtendTicketDueDateRequest
+{
+    public DateTime DueDate { get; set; }
 }
 
 public class TechnicianSummaryDto

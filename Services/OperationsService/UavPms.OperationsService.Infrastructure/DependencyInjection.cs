@@ -15,10 +15,8 @@ using UavPms.OperationsService.Application.Common.Interfaces;
 using UavPms.OperationsService.Application.Features.Missions;
 using UavPms.OperationsService.Application.Features.Assessments;
 using UavPms.OperationsService.Application.Features.Maintenance;
-using UavPms.OperationsService.Application.Features.Alerts;
 using UavPms.OperationsService.Application.Features.FlightControllers;
 using UavPms.OperationsService.Application.Features.Drones;
-using UavPms.OperationsService.Application.Features.Schedules;
 using UavPms.OperationsService.Application.Features.Telemetry.DTOs;
 using UavPms.Shared.Contracts.Interfaces;
 
@@ -86,13 +84,14 @@ public static class DependencyInjection
         // Đăng ký Unit of Work và Generic Repository
         services.AddScoped<IUnitOfWork, UnitOfWork>();
         services.AddScoped<GeographicAccessFilter>();
+        services.AddScoped<IRegionScopeAuthorizer, RegionScopeAuthorizer>();
         services.AddScoped(typeof(IGenericRepository<>), typeof(GenericRepository<>));
         services.AddScoped<IUserRepository, UserRepository>();
         
         // Đăng ký các Repositories quản lý phân cấp lưới điện & tài sản
         services.AddScoped<IRegionRepository, RegionRepository>();
-
-
+        services.AddScoped<ITransmissionLineRepository, TransmissionLineRepository>();
+        services.AddScoped<ISpanRepository, SpanRepository>();
         
         // Đăng ký các Repositories đặc thù 
         services.AddScoped<ITowerRepository, TowerRepository>();
@@ -105,6 +104,7 @@ public static class DependencyInjection
         services.AddScoped<IMissionLifecycleService, MissionLifecycleService>();
         services.AddScoped<IMissionRealtimeNotifier, MissionRealtimeNotifier>();
         services.AddHttpClient();
+        services.AddHttpClient<AssessmentWeatherForecast>(client => client.Timeout = TimeSpan.FromSeconds(5));
         services.AddScoped<PreMissionAssessmentService>();
         services.AddScoped<IPreMissionAssessmentService, PreMissionAssessmentService>();
         services.AddScoped<IDroneTechnicalInspectionService, DroneTechnicalInspectionService>();
@@ -127,14 +127,15 @@ public static class DependencyInjection
         services.AddScoped<IInspectionMediaRepository, InspectionMediaRepository>();
         services.AddSingleton<InMemoryDroneLiveStateService>();
         services.AddSingleton<IDroneLiveStateService>(sp => sp.GetRequiredService<InMemoryDroneLiveStateService>());
+        // Telemetry RAM-only: gói mới nhất mỗi Drone + tích lũy flight log mỗi nhiệm vụ (không ghi DB).
+        services.AddSingleton<TelemetryRamStore>();
         services.AddScoped<IDroneTelemetryService, DroneTelemetryService>();
         services.AddHostedService<MqttDroneConsumer>();
         services.AddHostedService<DroneTelemetryMaintenanceJob>();
 
         services.AddHostedService<PreMissionAssessmentExpiryJob>();
-        services.AddScoped<InspectionScheduleService>();
-        services.AddScoped<IInspectionScheduleService>(sp => sp.GetRequiredService<InspectionScheduleService>());
-        services.AddHostedService<InspectionScheduleRunnerJob>();
+        services.AddHostedService<SystemSettingDefaultsSeeder>();
+        services.AddHostedService<DeadlineReminderJob>();
 
         // Đăng ký HttpContextAccessor và CurrentUserServices
         services.AddHttpContextAccessor();
@@ -156,7 +157,6 @@ public static class DependencyInjection
         }
 
         services.AddScoped<ISystemSettingService, SystemSettingService>();
-        services.AddScoped<IEmergencyAlertService, EmergencyAlertService>();
 
         return services;
     }
