@@ -172,6 +172,12 @@ public class MissionController : ControllerBase
     public async Task<IActionResult> Start(Guid id, CancellationToken ct) { await _lifecycle!.StartAsync(id, ct); return Ok(new ApiResponse(true, "Mission started")); }
     [HttpPost("{id:guid}/complete")]
     [Authorize(Roles = UserRoles.AdminManagerInspector)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Complete(Guid id, CancellationToken ct) { await _lifecycle!.CompleteAsync(id, ct); return Ok(new ApiResponse(true, "Mission completed")); }
 
     [HttpPost("{id:guid}/flight-log")]
@@ -242,6 +248,12 @@ public class MissionController : ControllerBase
     }
     [HttpPost("{id:guid}/cancel")]
     [Authorize(Roles = UserRoles.AdminAndManager)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Cancel(Guid id, [FromBody] CancelMissionRequest? request = null, CancellationToken ct = default)
     {
         if (_lifecycle == null) return BadRequest(new ApiResponse(false, "Lifecycle service unavailable"));
@@ -422,7 +434,12 @@ public class MissionController : ControllerBase
     }
 
     [HttpGet]
-    [Authorize(Roles = UserRoles.AdminManagerAnalyst)]
+    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> List(
         [FromQuery] int page = 1,
         [FromQuery] int pageSize = 10,
@@ -450,6 +467,11 @@ public class MissionController : ControllerBase
 
     [HttpGet("{id:guid}")]
     [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Get(Guid id, CancellationToken cancellationToken = default)
     {
         var result = await _mediator.Send(new GetMissionDetailsQuery(id), cancellationToken);
@@ -458,6 +480,11 @@ public class MissionController : ControllerBase
 
     [HttpGet("my")]
     [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetMyMissions(CancellationToken cancellationToken = default)
     {
         var result = await _mediator.Send(new GetMyMissionsQuery(), cancellationToken);

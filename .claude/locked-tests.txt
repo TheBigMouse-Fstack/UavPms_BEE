@@ -27,6 +27,7 @@ Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/AiAcces
 # BE-REQ-005 Ops/SignalR batch (FR-001/002/009/010); mutation RED 2/5 fail (child-region + analyst telemetry), GREEN 5/5 (2026-11-29)
 Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be005OpsAccessTests.cs
 # BE-REQ-005 report scope + standalone ticket guard (FR-005/FR-015); RED: standalone approval hit NRE / would create ticket, GREEN 2/2 (2026-11-29)
+# 2026-12-07 (BE-REQ-203, pre-approved rule a): sửa setup Be005ReportScopeTests.cs dòng 113 đọc a.Media!.MissionId!.Value (InspectionMedia.MissionId chuyển nullable); giữ 100% assertion; file vẫn khóa
 Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be005ReportScopeTests.cs
 # 2026-11-29: Human Owner duyệt mở GET /ai-analysis/{id} cho Technician; đổi hẹp 1 assertion trong AiRbacAuthorizationAuditTests.cs (file vẫn khóa)
 # 2026-11-29: Human Owner duyệt gỡ cảnh báo legacy bước 1 (FR-013); đổi hẹp các assertion EmergencyAlert/CreatedAlerts trong AiBottomUpModularIntegrationTests.cs (file vẫn khóa)
@@ -69,7 +70,7 @@ Services/NotificationService/UavPms.NotificationService.Tests/Features/Notificat
 # P1-4 (Human Owner duyệt vùng Auth 2026-12-01): JWT ký theo Auth:AccessTokenExpiryMinutes, login/otp-send trả otpExpiresInSeconds/otpExpiresAt/resendCooldownSeconds, IdentityService đọc setting không qua cache RAM (RED: không biên dịch)
 Services/IdentityService/UavPms.IdentityService.Tests/Features/Auth/AuthSettingsFromSystemSettingsTests.cs
 # P1-4: InspectionEvaluationService chấm theo ngưỡng Ai:* gửi kèm request, ngưỡng thiếu/ngoài khoảng thì dùng cấu hình tĩnh (2026-12-01; RED 1/2 fail trên code cũ)
-Services/InspectionEvaluationService/UavPms.InspectionEvaluationService.Tests/DynamicThresholdTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/DynamicThresholdTests.cs
 # P1-4: màn System Settings ẩn khóa đã seed nhưng chưa có nơi dùng (2026-12-01; RED 1/1 fail trên code cũ)
 Services/OperationsService/UavPms.OperationsService.Tests/Infrastructure/UnusedSettingKeysHiddenTests.cs
 # 2026-12-01: Human Owner duyệt (BRL-09 + sửa fixture): đổi hẹp ca phiếu tự sinh trong Be005WorkflowRulesTests, MaintenanceNotificationRecipientsTests, ReviewTicketNotificationTests sang phiếu Open / chỉ báo Manager; xóa LeadTechnicianActiveAccountTests (F4 không còn áp dụng); thêm Headers cho FormFile trong MissionMediaExifFallbackTests
@@ -124,3 +125,77 @@ Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysi
 # 2026-12-06 Human Owner duyệt sửa hẹp HC01 trong Be201TowerSpanGate5Tests.cs: loại thư mục/project *Tests* khỏi phạm vi quét static C-01 (giữ nguyên danh sách domain bản đồ cấm và mọi assertion; file vẫn khóa)
 Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be201TowerSpanGate5Tests.cs
 Services/OperationsService/UavPms.OperationsService.Tests/Features/Towers/Be201TopologyUnitTests.cs
+# BE-REQ-201 FIX 1 (2026-12-06, JUDGE B-01/NB-01): RED 3/3 fail (legacy RegionCode header bỏ qua V3 + region scope và tạo Tower.TransmissionLineId=null; placeholder SequenceOrder=0 gây 409 giả khi chèn cột giữa tuyến có cột đầu trong mission mở)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be201ImportScopeRegressionTests.cs
+# BE-REQ-202 RED (2026-12-06): Unit 18/18 FAIL (NotImplementedException ở ProjectRules stub, thiếu InspectionProject/InspectionProjectTower/MissionSpan/InspectionProjectController/ConflictErrorCodes/GeographicAccessFilter.ApplyToProjects/Ocelot routes); Gate 5 Integration 11/11 FAIL (endpoint /api/v1/projects* trả 404, thiếu ProjectId trên MF01/Mission)
+# Q2=A (BE-REQ-202, 2026-12-06): Human Owner duyệt cập nhật tối thiểu fixture Be101ApiFactory.cs (chỉ seed 1 InspectionProject Active trong SeedRegionAsync + truyền projectId trong Mf01Payload) và Be101AuditFixR2Tests.cs (truyền projectId trong IdempotentPayload); Be101AuditFixTests.cs giữ nguyên; giữ 100% assertion cũ; file vẫn khóa
+# 2026-12-07: Human Owner duyệt sửa hẹp setup trong Be202InspectionProjectGate5Tests.cs (FR002 dùng SystemAdmin tạo lineB/tOtherRegion ở regionB; FR007 đặt startDate dự án = UtcNow-1h và khung a1 = UtcNow+5m..+3h; giữ nguyên 100% assertion; file vẫn khóa)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be202InspectionProjectGate5Tests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Projects/Be202ProjectRulesUnitTests.cs
+# BE-REQ-203 RED (2026-12-07): Unit 6/6 FAIL (NotImplementedException ở FieldReportRules stub); Gate 5 Integration 4/4 FAIL (endpoint /api/v1/field-reports & /defect-categories trả 404, DetectedAnomalies.MediaId đang NOT NULL)
+# 2026-12-07 (a): Cập nhật Be005ReportScopeTests.cs (.MissionId!.Value do InspectionMedia.MissionId chuyển nullable) và truy vấn jsonb OutboxMessages.Payload trong Be203FieldReportGate5Tests.cs (chuyển Contains về RAM, giữ 100% assertion)
+# 2026-12-07 Human Owner: DefectCategories theo 5 lớp AI production + OTHER (bỏ CORROSION/CRACK/HOTSPOT/VEGETATION) → đổi assertion FR001 Be203FieldReportGate5Tests.cs + setup dòng 405 CORROSION→BIRD_NEST
+Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/Be203FieldReportGate5Tests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/FieldReports/Be203FieldReportUnitTests.cs
+# BE-REQ-203 FIX 1 (2026-12-07, JUDGE B-01/B-02): RED 2/2 fail (Span FieldReport ticket thiếu lọc vùng Span.TransmissionLine.RegionId dẫn tới 403/ẩn phiếu trong MaintenanceTicketService; PUT /anomalies/{id}/tower và validate thiếu kiểm tra tồn tại/active/vùng trực tiếp và ManagerId stale khi đổi tài sản)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be203SpanTicketScopeRegressionTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/Be203JudgeFixRegressionTests.cs
+# BE-REQ-204 RED (2026-12-07): Unit 5/5 FAIL (NotImplementedException ở MaintenanceTicketV3Rules stub và StartProgress ghi đè StartedAt); Gate 5 Integration 5/5 FAIL (POST /materials trả 200 thay vì 410 Gone, thiếu cột/bảng MaintenanceTicketReworks, chưa kiểm Confirmed và chưa kiểm trường kỹ thuật/VerificationNotes)
+# 2026-12-07 (a): Cập nhật Be204MaintenanceV3Gate5Tests.cs L419/L450/L470 dùng DateTime.UtcNow thay cho AddSeconds(-1) do test chạy trong <1s nên AddSeconds(-1) rơi trước StartedAt; giữ 100% assertion
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be204MaintenanceV3Gate5Tests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Maintenance/Be204MaintenanceV3UnitTests.cs
+# 2026-12-07 (b): DefectImageAsBeforeProofTests.cs: superseded by BE-REQ-204 FR-014 (bỏ fallback ảnh defect làm ảnh Before; bổ sung V3 technical fields trong setup)
+# 2026-12-07 (b): TicketWorkByTechnicianTests.cs: superseded by BE-REQ-204 FR-014 (LogMaterialAsync trả ENDPOINT_GONE; bổ sung V3 technical fields & VerificationNotes trong setup)
+# 2026-12-07 (a): Be005WorkflowRulesTests.cs: superseded by BE-REQ-204 FR-014 (bổ sung V3 technical fields khi gửi PendingVerification, giữ 100% assertion Before/After & ReworkReason)
+# 2026-12-07 (a): MaintenanceNotificationRecipientsTests.cs: superseded by BE-REQ-204 FR-014 (bổ sung V3 technical fields & VerificationNotes trong setup, giữ 100% assertion thông báo)
+# 2026-12-07 (b): TicketRealtimeProgressTests.cs: superseded by BE-REQ-204 FR-014 (TechnicianLogsMaterial assert ENDPOINT_GONE không phát realtime event; bổ sung Before proof, V3 technical fields & VerificationNotes trong setup)
+# BE-REQ-205 RED (2026-12-07): Unit 14/14 FAIL (NotImplementedException ở InspectionMediaStates stub); AI Gate 5 4/4 FAIL (thiếu 6 cột AiProcessingStatus/ReviewStatus/ParentMediaId/TimestampSeconds/ReviewedById/ReviewedAt và route /mark-clean, /captured-frames, /manual-anomalies trả 404); Operations Gate 5 2/2 FAIL (POST /complete trả 200 khi 0 media thay vì 409, thiếu cột AiProcessingStatus trên InspectionMedia)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/MediaReview/Be205AnalystMediaRulesUnitTests.cs
+Services/AIInspectionService/UavPms.AIInspectionService.IntegrationTests/Be205AnalystIndependentAiGate5Tests.cs
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be205MissionCompleteAndMediaListGate5Tests.cs
+# 2026-12-07 (b): Be202InspectionProjectGate5Tests.cs: superseded by BE-REQ-205 FR-006 (bổ sung FR-008: seed 1 InspectionMedia Completed ở FR007 trước /complete, giữ 100% assertion; file vẫn khóa)
+# BE-REQ-205 FIX 1 (2026-12-07, JUDGE L9): RED 1/1 fail (hủy Mission InProgress không truyền reason trả 200 thay vì 400 CANCEL_REASON_REQUIRED)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be205CancelInProgressRegressionTests.cs
+# BE-REQ-207 RED (2026-12-07): Gate 5 5/5 FAIL (thiếu targetAssetType/spanId/anchorLatitude/anchorLongitude trên GisAnomalyDto & GisAlertDto, thiếu openAnomalyCount/maxSeverity trên GisSpanDto, thiếu ProducesResponseType trên RegionController, thiếu parentId/type trên RegionDto)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be207GisAssetAnchorGate5Tests.cs
+# BE-REQ-208 supersede Q4b theo Human Owner 2026-12-07 (không xóa, kích hoạt lại được):
+# - Cập nhật hẹp Be201TowerSpanGate5Tests.cs (L86 GET /lines/{id} sau DELETE -> 200 isActive=false; FR006_Q4b giữ assert tắt cột 0 active / 2 inactive, bật lại khôi phục đúng 2 Span cũ cùng Id)
+# - Cập nhật hẹp DeleteInUseGuardTests.cs (IsActive=false / Unavailable, giữ 100% assert 409 RESOURCE_IN_ACTIVE_MISSION)
+# - BE-REQ-208 RED (2026-12-07, CI=true PostgreSQL): Be208 9/10 FAIL, Be201 2/2 FAIL, DeleteInUseGuard 4/10 FAIL (15 fail đúng lý do)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be208NoDeleteDeactivateReactivateGate5Tests.cs
+# 2026-12-07 (BE-REQ-204b): BE-REQ-204b gỡ API vật tư theo Human Owner 2026-12-07 (supersede BE-REQ-204 FR-001 410) — cập nhật hẹp Be204MaintenanceV3Gate5Tests.cs (410 -> 404, bỏ materialLogs), TicketRealtimeProgressTests.cs (gỡ case LogMaterialAsync), TicketWorkByTechnicianTests.cs (bỏ LogMaterialAsync, giữ UploadProofAsync 403); 3 file vẫn khóa
+# 2026-12-07 (Q3): BE-REQ-209 Region 2 cấp — Human Owner duyệt 2026-12-07 — cập nhật hẹp chỉ đổi seed Region sang Cấp 2 Ward (có parent Cấp 1) trong 7 file khóa (Be101ApiFactory.cs, Be201TowerSpanGate5Tests.cs, Be201ImportScopeRegressionTests.cs, Be202InspectionProjectGate5Tests.cs, Be208NoDeleteDeactivateReactivateGate5Tests.cs, TowerImportTests.cs, MissionRosterRolesTests.cs); giữ 100% assertion gốc
+# BE-REQ-209 RED (2026-12-07, CI=true PostgreSQL): 5/7 FAIL (FR001_FR002 type="", FR002 POST type="" 201, FR003 POST /lines Cấp 1 201 thay vì 400 REGION_LEVEL_NOT_OPERATIONAL, FR004 GET /regions chưa lọc type/parentId, FR005a scope/resolve vẫn trả cột IsActive=false); 2/7 PASS (FR005b ProducesResponseType & FR006 401/403/404 đã có sẵn)
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be209TwoLevelRegionGate5Tests.cs
+# 2026-12-07 setup-only: tag 8→32 ký tự vì [..16] ném ArgumentOutOfRange khi suffix < 5 ký tự (lỗi do 5e9a1ba); assertion giữ nguyên — Control Tower duyệt
+# BE-REQ-210 RED (2026-12-07, CI=true PostgreSQL + Unit): 7/8 FAIL đúng lý do (AI Unit 3/3 FAIL: NotImplementedException stub + gRPC Critical thắng + SeverityWeight=5 tạo Priority Emergency; Ops Unit 3/3 FAIL: EmergencySeverityWeight + EmergencyAlerts.Any + DeadlineReminderJob SeverityWeight>=4; Ops Gate 5 PostgreSQL 1/2 FAIL: thiếu additive field isEmergency trên GisAnomalyDto/GisAlertDto, FR005 RBAC 401/404/SystemAdmin PASS)
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/Be210EmergencyByCategoryUnitTests.cs
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/Be210EmergencyByCategoryUnitTests.cs
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be210EmergencyByCategoryGate5Tests.cs
+
+# BE-REQ-211 RED: local evaluator expected; existing GrpcInspectionEvaluationClient confirmed as actual (1 test failed).
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/Be211LocalEvaluationGate5Tests.cs
+
+# BE-REQ-211 Human Owner approved moving DynamicThresholdTests + adapting AiSettingsFromSystemSettingsTests solely for removal of the gRPC transport. Scoring outcomes and live DB reads remain covered.
+Services/AIInspectionService/UavPms.AIInspectionService.Tests/Features/AIAnalysis/LocalInspectionEvaluationScoringTests.cs
+
+# BE-REQ-211: Human Owner approved transport-only rename in locked Be203FieldReportUnitTests; assertions unchanged.
+
+# BE-REQ-212: Human Owner approved only the replacement of the legacy request-outbox check with durable queued-run and no Rabbit request assertions in AiBottomUpModularIntegrationTests.
+
+# BE-REQ-213 RED: real broker incorrectly accepts an unroutable publish as successful.
+# 2026-12-09 Human Owner approved updating WithWaitStrategy to UntilMessageIsLogged("Server startup complete") in Be213MandatoryBrokerTests.cs for CI readiness (assertions unchanged).
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be213MandatoryBrokerTests.cs
+
+# BE-REQ-206 RED 4 scenarios on real PostgreSQL: Analyst can access API, no V1 on Complete or Close, retired tables still exist.
+Services/OperationsService/UavPms.OperationsService.IntegrationTests/Be206ReportsV3Gate5Tests.cs
+# BE-REQ-206 FR-001 (2026-12-09, Human Owner approved supersede): RbacTighteningTests.cs:44 only; remove Analyst from the expected roles of GetPaged/GetStatistics/GetById so only SystemAdmin and Manager remain. All other assertions stay locked.
+# BE-REQ-214 (2026-12-10): Human Owner duyệt Q1–Q3 và supersede đúng bảy file khóa sau. Giữ assertion từ chối ghi, D-07, telemetry, dự án và /reports*. BE-REQ-209 FR-003 giữ nguyên.
+# Be005OpsAccessTests.cs: thay BE-REQ-005 FR-001/003/004 phần đọc (vùng hoặc phân công đúng role); ca review thiếu vùng gọi lệnh ghi thực sự, giữ assertion 403. RED 3/7: scope đọc cũ, GIS cấp nhầm quyền và confirm kiểm role quá muộn.
+# MissionAccessPolicyTests.cs; AnomalyVisibilityParityTests.cs: quyền đọc OR và parity list/chi tiết. Giữ CanReview/CanUpload bị chặn khi thiếu điều kiện. RED AI unit 7/17.
+# AiAccessAcceptanceTests.cs: mở role đọc, ID bị che 404 và thu hồi quyền ghi ngay khi mất một điều kiện. Be203FieldReportGate5Tests.cs: 404 phiếu nguồn ngoài quyền, fixture phiếu đúng Technician. RED AI PostgreSQL/PostGIS 4/9.
+# TicketWorkByTechnicianTests.cs: đọc theo vùng/assignment, thay 403 bằng 404 cho GET ngoài quyền và bổ sung scope đúng cho ca sửa hợp lệ. DefectImageAsBeforeProofTests.cs: chỉ bổ sung neo vùng và scope trong fixture, giữ assertion minh chứng. RED Ops unit 4/13.
+# MissionLinearWorkflowTests.cs trước đây chưa khóa: cập nhật ca chỉ đọc Inspector cùng vùng; khóa chung từ BE-REQ-214.
+Services/OperationsService/UavPms.OperationsService.Tests/Features/Missions/MissionLinearWorkflowTests.cs
+# BE-REQ-214 (2026-12-10): Human Owner duyệt sửa setup ở MissionLinearWorkflowTests.GetMissionMaintenanceTasksAsync, Be005WorkflowRulesTests.Verification_NeedsBeforeAndAfterPhotos_AndReworkNeedsReason và MaintenanceNotificationRecipientsTests.TicketProgress_NotifiesTheOtherParty_NeverTheActor. Đồng bộ vùng của mission/cột hoặc tạo neo vùng thật trong fixture và cấp đúng scope Technician. Giữ mọi assertion nghiệp vụ và thông báo.
+# BE-REQ-214 FR-004 (2026-12-10): Human Owner duyệt đổi duy nhất assertion role của GetPendingAnomalies trong AiRbacAuthorizationAuditTests.cs sang đủ 5 role. Giữ nguyên assertion của ValidateAnomaly, AssignTower và các thao tác ghi khác. Bốn file tiếp tục khóa.

@@ -35,7 +35,7 @@ public class GetMissionAiDetectionsQueryHandler
             ?? throw new KeyNotFoundException($"Mission with ID '{request.MissionId}' was not found.");
         // Defect của nhiệm vụ chỉ người tham gia (và Manager/Analyst của vùng) được xem (spec §4).
         if (!await _accessPolicy.CanViewAsync(mission))
-            throw new ForbiddenException("MISSION_DEFECT_ACCESS_DENIED");
+            throw new KeyNotFoundException($"Mission with ID '{request.MissionId}' was not found.");
 
         var mediaList = await _inspectionMediaRepository.GetByMissionIdWithDetailsAsync(request.MissionId);
 
@@ -58,7 +58,7 @@ public class GetMissionAiDetectionsQueryHandler
                 return new MissionAiDetectionMediaDto
                 {
                     MediaId = media.Id,
-                    MissionId = media.MissionId,
+                    MissionId = media.MissionId ?? request.MissionId,
                     TowerId = media.TowerId,
                     MediaType = media.MediaType,
                     FileUrl = media.FileUrl,

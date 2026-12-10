@@ -250,7 +250,7 @@ public class AiInspectionPipelineTests
         callbackResult.CreatedAlerts.Should().Be(0);
 
         var cloudAnomaly = await context.DetectedAnomalies.SingleAsync(a => a.AnalysisRunId == runId);
-        (await context.EmergencyAlerts.AnyAsync(a => a.AnomalyId == cloudAnomaly.Id)).Should().BeFalse();
+        (await context.MaintenanceTickets.AnyAsync(t => t.AnomalyId == cloudAnomaly.Id)).Should().BeFalse();
     }
 
     [Fact]
@@ -319,9 +319,7 @@ public class AiInspectionPipelineTests
         savedRun.Status.Should().Be(AIAnalysisStatus.Queued);
         savedRun.ModelName.Should().Be("RF-DETR");
 
-        var outboxMsg = await context.OutboxMessages.SingleAsync();
-        outboxMsg.MessageType.Should().Be(nameof(AIAnalysisRequestedEvent));
-        outboxMsg.Payload.Should().Contain(savedRun.Id.ToString());
+        (await context.OutboxMessages.AnyAsync(message => message.MessageType == "AIAnalysisRequestedEvent")).Should().BeFalse();
     }
 
     private static ProcessAiAnalysisResultCommandHandler CreateCallbackHandler(ApplicationDbContext context)
@@ -514,7 +512,7 @@ public class AiInspectionPipelineTests
         reloadedRun1Ci.ValidationStatus.Should().Be(DetectedAnomaly.StatusConfirmed);
 
         // FR-013: không có cảnh báo legacy nào được tạo qua hai lượt phân tích.
-        (await context.EmergencyAlerts.AnyAsync()).Should().BeFalse();
+        (await context.MaintenanceTickets.AnyAsync()).Should().BeFalse();
 
         // GET /api/v1/missions/{missionId}/ai-analysis/detections returns only the 2 active detections (SupersededById == null).
         var queryHandler = new GetMissionAiDetectionsQueryHandler(

@@ -16,6 +16,7 @@ using UavPms.OperationsService.Domain.Enums;
 using UavPms.OperationsService.Domain.Interfaces.Services;
 using UavPms.OperationsService.Application.Common.Interfaces;
 using UavPms.OperationsService.Infrastructure.Persistence;
+using UavPms.OperationsService.Infrastructure.Authorization;
 using UavPms.Shared.Contracts.Constants;
 using UavPms.Shared.Contracts.Events;
 
@@ -64,14 +65,13 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new BusinessRuleException("Due date cannot be in the past");
         }
 
-        // 4. Technician validation
-        var tech = await LoadTechnicianAsync(request.TechnicianId, ct);
-
-        // 5. Cột điện của phiếu suy ra từ bất thường (anomaly.TowerId), không nhận từ request.
-
-        // 6. Anomaly validation
+        // 4. Anomaly validation (tải kèm Tower, Span và Mission/Project để auto-fill & kiểm tra vùng)
         var anomaly = await _db.DetectedAnomalies
             .Include(a => a.Tower)
+            .Include(a => a.Span!)
+                .ThenInclude(s => s.TransmissionLine)
+            .Include(a => a.Media!)
+                .ThenInclude(m => m.Mission)
             .FirstOrDefaultAsync(a => a.Id == request.AnomalyId && !a.IsDeleted, ct);
         if (anomaly == null)
         {
@@ -79,12 +79,18 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         }
 
         // Manager chỉ tạo phiếu cho defect trong vùng của mình (SystemAdmin mọi vùng).
-        var ticketRegionId = await AnomalyRegionIdAsync(anomaly.Id, ct);
+        var missionId = anomaly.Media?.MissionId;
+        var ticketRegionId = await ResolveTicketRegionIdAsync(anomaly.Id, missionId, ct);
         if (!await RegionScope.IsGrantedAsync(_db, _currentUser, ticketRegionId, ct))
         {
             throw new ForbiddenException("TICKET_REGION_SCOPE_REQUIRED");
         }
-        await EnsureTechnicianEligibleAsync(tech, ticketRegionId, ct);
+
+        // BE-REQ-204 FR-002: chỉ tạo phiếu từ anomaly đã Confirmed.
+        if (!string.Equals(anomaly.ValidationStatus, DetectedAnomaly.StatusConfirmed, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new BusinessRuleException("ANOMALY_NOT_CONFIRMED", "A maintenance ticket can only be created from a Confirmed anomaly.");
+        }
 
         // Mỗi defect chỉ một phiếu đang mở; phiếu cũ đã đóng hoặc hủy thì được tạo phiếu mới.
         var hasOpenTicket = await _db.MaintenanceTickets.AnyAsync(t => t.AnomalyId == anomaly.Id && !t.IsDeleted &&
@@ -94,12 +100,20 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new BusinessRuleException(ConflictErrorCodes.TicketAlreadyOpen, "This defect already has an open maintenance ticket.");
         }
 
-        // 7. Generate TicketCode
+        // 5. Technician optional (null => phiếu Open; có TechnicianId => kiểm tra Active + đúng vùng => Assigned)
+        User? tech = null;
+        if (request.TechnicianId is Guid techId && techId != Guid.Empty)
+        {
+            tech = await LoadTechnicianAsync(techId, ct);
+            await EnsureTechnicianEligibleAsync(tech, ticketRegionId, ct);
+        }
+
+        // 6. Generate TicketCode
         var today = DateTime.UtcNow.Date;
         var countToday = await _db.MaintenanceTickets.CountAsync(t => t.CreatedAt >= today, ct);
         var ticketCode = $"TCK-{DateTime.UtcNow:yyyyMMdd}-{(countToday + 1):D3}";
 
-        var managerId = _currentUser.UserId != Guid.Empty ? _currentUser.UserId : (tech.CreatedBy ?? Guid.Empty);
+        var managerId = _currentUser.UserId != Guid.Empty ? _currentUser.UserId : (tech?.CreatedBy ?? Guid.Empty);
         var now = DateTime.UtcNow;
 
         var ticket = new MaintenanceTicket
@@ -108,14 +122,16 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             TicketCode = ticketCode,
             AnomalyId = request.AnomalyId,
             Anomaly = anomaly,
+            MissionId = missionId,
+            ProjectId = anomaly.Media?.Mission?.ProjectId,
             ManagerId = managerId,
-            TechnicianId = request.TechnicianId,
+            TechnicianId = tech?.Id,
             Technician = tech,
-            Status = request.TechnicianId != Guid.Empty ? TicketStatus.Assigned : TicketStatus.Open,
+            Status = tech != null ? TicketStatus.Assigned : TicketStatus.Open,
             Priority = parsedPriority,
             Description = request.Description,
             DueDate = request.DueDate,
-            AssignedAt = now,
+            AssignedAt = tech != null ? now : null,
             CreatedAt = now,
             IsDeleted = false
         };
@@ -130,14 +146,17 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             TableName = "MaintenanceTickets",
             RecordId = ticket.Id,
             ActionType = "TicketCreated",
-            NewValues = JsonSerializer.Serialize(new { ticket.TicketCode, ticket.Status, ticket.Priority, ticket.TechnicianId }),
+            NewValues = JsonSerializer.Serialize(new { ticket.TicketCode, ticket.Status, ticket.Priority, ticket.TechnicianId, ticket.MissionId, ticket.ProjectId }),
             OldValues = "{}",
             IpAddress = _currentUser.IpAddress ?? "",
             UserAgent = _currentUser.UserAgent ?? "",
             CreatedAt = now
         });
 
-        MaintenanceTicketNotifications.NotifyTechnicianAssigned(_db, ticket, tech.Id, anomaly.TowerId, now);
+        if (tech != null)
+        {
+            MaintenanceTicketNotifications.NotifyTechnicianAssigned(_db, ticket, tech.Id, anomaly.TowerId, now);
+        }
         await AddTicketEventAsync(ticket, MaintenanceTicketRealtimeEvent.Created, ct);
 
         await _db.SaveChangesAsync(ct);
@@ -169,7 +188,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         }
 
         var tech = await LoadTechnicianAsync(request.TechnicianId, ct);
-        await EnsureTechnicianEligibleAsync(tech, await AnomalyRegionIdAsync(ticket.AnomalyId, ct), ct);
+        await EnsureTechnicianEligibleAsync(tech, await TicketRegionIdAsync(ticket, ct), ct);
         var old = new { ticket.TechnicianId, ticket.DueDate, Status = ticket.Status.ToString() };
         var now = DateTime.UtcNow;
 
@@ -283,7 +302,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             var ticket = await _db.MaintenanceTickets.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id && !t.IsDeleted, ct)
                 ?? throw new NotFoundException("Maintenance ticket not found");
             await EnsureManagerTicketScopeAsync(ticket, ct);
-            var ticketRegionId = await AnomalyRegionIdAsync(ticket.AnomalyId, ct);
+            var ticketRegionId = await TicketRegionIdAsync(ticket, ct);
             return ticketRegionId is Guid regionId ? new[] { regionId } : null;
         }
 
@@ -344,11 +363,12 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         }
     }
 
-    public async Task<MaintenanceTicketDto> UpdateTicketStatusAsync(Guid ticketId, string newStatus, string? reason = null, CancellationToken ct = default)
+    public Task<MaintenanceTicketDto> UpdateTicketStatusAsync(Guid ticketId, string newStatus, string? reason = null, CancellationToken ct = default) =>
+        UpdateTicketStatusAsync(ticketId, new UpdateTicketStatusRequest { Status = newStatus, Reason = reason }, ct);
+
+    public async Task<MaintenanceTicketDto> UpdateTicketStatusAsync(Guid ticketId, UpdateTicketStatusRequest request, CancellationToken ct = default)
     {
-        var ticket = await _db.MaintenanceTickets
-            .Include(t => t.MaintenanceProofs)
-            .Include(t => t.MaterialLogs)
+        var ticket = await TicketsForCommandQuery()
             .FirstOrDefaultAsync(t => t.Id == ticketId && !t.IsDeleted, ct);
 
         if (ticket == null)
@@ -356,8 +376,8 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new NotFoundException("Maintenance ticket not found");
         }
 
-        // IDOR Guard
-        await EnsureTicketAccessAsync(ticket, ct);
+        if (!await ReadableTickets(_db.MaintenanceTickets).AnyAsync(t => t.Id == ticketId, ct))
+            throw new ForbiddenException("TICKET_REGION_SCOPE_REQUIRED");
 
         // Terminal State Guard (Closed / Cancelled)
         if (ticket.Status is TicketStatus.Closed or TicketStatus.Cancelled)
@@ -365,35 +385,16 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new BusinessRuleException($"Cannot modify status of a terminal ticket ('{ticket.Status}').");
         }
 
+        var newStatus = request.Status;
         if (string.Equals(newStatus, "InProgress", StringComparison.OrdinalIgnoreCase))
         {
             if (ticket.Status == TicketStatus.PendingVerification)
             {
-                // MF04 Activity Diagram: Manager rejects repair proofs -> rework required -> InProgress
-                if (!IsManagerOrAdmin())
-                {
-                    throw new ForbiddenException("TICKET_REJECT_REQUIRES_MANAGER: Only a Manager or SystemAdmin can reject repair proofs for rework.");
-                }
-                // FR-014: trả về làm lại phải có lý do để Technician biết cần sửa gì.
-                if (string.IsNullOrWhiteSpace(reason))
-                {
-                    throw new BusinessRuleException("REWORK_REASON_REQUIRED", "A reason is required to return the ticket for rework.");
-                }
-                ticket.Status = TicketStatus.InProgress;
-                NotifyTicketParty(ticket.TechnicianId, ticket, "MAINTENANCE_REWORK_REQUIRED", "Yêu cầu sửa chữa lại",
-                    $"Minh chứng cho phiếu bảo trì {ticket.TicketCode} bị từ chối: {reason.Trim()}. Vui lòng thực hiện và tải lại minh chứng.");
+                await ReturnForReworkAsync(ticket, request, ct);
             }
             else if (ticket.Status is TicketStatus.Assigned or TicketStatus.Open)
             {
-                EnsureRepairWorker(ticket);
-                if (ticket.TechnicianId == null)
-                {
-                    throw new BusinessRuleException("Cannot start progress on a ticket that has no technician assigned.");
-                }
-                ticket.Status = TicketStatus.InProgress;
-                ticket.StartedAt = DateTime.UtcNow;
-                NotifyTicketParty(ticket.ManagerId, ticket, "MAINTENANCE_STARTED", "Phiếu bảo trì đang thực hiện",
-                    $"Kỹ thuật viên đã bắt đầu xử lý phiếu {ticket.TicketCode}.");
+                await StartTicketProgressAsync(ticket, ct);
             }
             else
             {
@@ -402,61 +403,19 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         }
         else if (string.Equals(newStatus, "PendingVerification", StringComparison.OrdinalIgnoreCase))
         {
-            if (ticket.Status != TicketStatus.InProgress)
-            {
-                throw new BusinessRuleException($"Cannot transition ticket directly from {ticket.Status} to PendingVerification");
-            }
-            EnsureRepairWorker(ticket);
-            // FR-014: gửi nghiệm thu cần đủ ảnh trước và sau khi sửa.
-            var proofTypes = await _db.MaintenanceProofs
-                .Where(p => p.TicketId == ticketId && !p.IsDeleted)
-                .Select(p => p.ProofType)
-                .Distinct()
-                .ToListAsync(ct);
-            // Phiếu sinh từ khuyết tật: ảnh UAV chụp khuyết tật đã là ảnh trước sửa chữa, Technician chỉ cần tải ảnh sau.
-            var hasDefectImage = await _db.DetectedAnomalies
-                .Where(a => a.Id == ticket.AnomalyId && a.Media != null)
-                .AnyAsync(a => a.Media!.FileUrl != "", ct);
-            var hasBefore = hasDefectImage || proofTypes.Contains(MaintenanceProof.ProofTypeBefore);
-            if (!hasBefore || !proofTypes.Contains(MaintenanceProof.ProofTypeAfter))
-            {
-                throw new BusinessRuleException("REPAIR_PROOF_BEFORE_AFTER_REQUIRED", "Both before-repair and after-repair photos are required before verification.");
-            }
-            ticket.Status = TicketStatus.PendingVerification;
-            NotifyTicketParty(ticket.ManagerId, ticket, "MAINTENANCE_PENDING_VERIFICATION", "Phiếu bảo trì chờ nghiệm thu",
-                $"Phiếu {ticket.TicketCode} đã có minh chứng trước/sau, chờ bạn nghiệm thu.");
+            await SubmitForVerificationAsync(ticket, request, ct);
         }
         else if (string.Equals(newStatus, "Closed", StringComparison.OrdinalIgnoreCase))
         {
-            // Closing is the manager's acceptance step: same rules, audit and anomaly update as PUT /close.
             if (!IsManagerOrAdmin())
             {
                 throw new ForbiddenException("TICKET_CLOSE_REQUIRES_MANAGER: Only a Manager or SystemAdmin can accept and close a ticket.");
             }
-            return await CloseTicketAsync(ticketId, ct);
+            return await CloseTicketAsync(ticketId, new CloseMaintenanceTicketRequest { VerificationNotes = request.VerificationNotes ?? request.Reason }, ct);
         }
         else if (string.Equals(newStatus, "Cancelled", StringComparison.OrdinalIgnoreCase))
         {
-            if (!IsManagerOrAdmin())
-            {
-                throw new ForbiddenException("TICKET_CANCEL_REQUIRES_MANAGER: Only a Manager or SystemAdmin can cancel a ticket.");
-            }
-            // Chỉ hủy khi chưa ai bắt đầu sửa; đã sửa thì đi tiếp tới nghiệm thu để giữ minh chứng và vật tư đã dùng.
-            if (ticket.Status is not (TicketStatus.Open or TicketStatus.Assigned))
-            {
-                throw new BusinessRuleException("TICKET_CANCEL_NOT_ALLOWED",
-                    $"Only Open or Assigned tickets can be cancelled; current status is '{ticket.Status}'.");
-            }
-            // Lý do bắt buộc để người giữ phiếu và người tra cứu sau này biết vì sao phiếu bị dừng.
-            if (string.IsNullOrWhiteSpace(reason))
-            {
-                throw new BusinessRuleException("CANCEL_REASON_REQUIRED", "A reason is required to cancel a maintenance ticket.");
-            }
-            if (reason.Trim().Length > MaxCancelReasonLength)
-            {
-                throw new BusinessRuleException("CANCEL_REASON_TOO_LONG", $"The cancel reason is limited to {MaxCancelReasonLength} characters.");
-            }
-            CancelTicket(ticket, reason.Trim());
+            await CancelTicketWithGuardAsync(ticket, request, ct);
         }
         else
         {
@@ -470,6 +429,131 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         return MapToDto(ticket);
     }
 
+    private async Task ReturnForReworkAsync(MaintenanceTicket ticket, UpdateTicketStatusRequest request, CancellationToken ct)
+    {
+        if (!IsManagerOrAdmin())
+        {
+            throw new ForbiddenException("TICKET_REJECT_REQUIRES_MANAGER: Only a Manager or SystemAdmin can reject repair proofs for rework.");
+        }
+        await EnsureManagerTicketScopeAsync(ticket, ct);
+
+        var reworkReason = MaintenanceTicketV3Rules.ValidateReworkReason(request.ReworkReason ?? request.Reason);
+        var now = DateTime.UtcNow;
+        var nextNumber = (await _db.MaintenanceTicketReworks
+            .Where(r => r.TicketId == ticket.Id && !r.IsDeleted)
+            .MaxAsync(r => (int?)r.ReworkNumber, ct) ?? 0) + 1;
+
+        var rework = new MaintenanceTicketRework
+        {
+            Id = Guid.NewGuid(),
+            TicketId = ticket.Id,
+            ReworkNumber = nextNumber,
+            Reason = reworkReason,
+            RequestedById = _currentUser.UserId != Guid.Empty ? _currentUser.UserId : ticket.ManagerId,
+            RequestedAt = now,
+            CreatedAt = now
+        };
+        _db.MaintenanceTicketReworks.Add(rework);
+        ticket.Reworks.Add(rework);
+
+        // ActualStartedAt (StartedAt) giữ nguyên lần đầu, không ghi đè khi rework.
+        ticket.Status = TicketStatus.InProgress;
+        _db.AuditLogs.Add(new AuditLog
+        {
+            Id = Guid.NewGuid(),
+            UserId = rework.RequestedById,
+            TableName = "MaintenanceTickets",
+            RecordId = ticket.Id,
+            ActionType = "TicketReturnedForRework",
+            OldValues = JsonSerializer.Serialize(new { Status = nameof(TicketStatus.PendingVerification) }),
+            NewValues = JsonSerializer.Serialize(new { ReworkNumber = nextNumber, Reason = reworkReason }),
+            IpAddress = _currentUser.IpAddress ?? "",
+            UserAgent = _currentUser.UserAgent ?? "",
+            CreatedAt = now
+        });
+
+        NotifyTicketParty(ticket.TechnicianId, ticket, "MAINTENANCE_REWORK_REQUIRED", "Yêu cầu sửa chữa lại",
+            $"Minh chứng cho phiếu bảo trì {ticket.TicketCode} bị từ chối: {reworkReason}. Vui lòng thực hiện và tải lại minh chứng.");
+    }
+
+    private async Task StartTicketProgressAsync(MaintenanceTicket ticket, CancellationToken ct)
+    {
+        await EnsureRepairWorkerAsync(ticket, ct);
+        if (ticket.TechnicianId == null)
+        {
+            throw new BusinessRuleException("Cannot start progress on a ticket that has no technician assigned.");
+        }
+        ticket.Status = TicketStatus.InProgress;
+        ticket.StartedAt ??= DateTime.UtcNow;
+        NotifyTicketParty(ticket.ManagerId, ticket, "MAINTENANCE_STARTED", "Phiếu bảo trì đang thực hiện",
+            $"Kỹ thuật viên đã bắt đầu xử lý phiếu {ticket.TicketCode}.");
+    }
+
+    private async Task SubmitForVerificationAsync(MaintenanceTicket ticket, UpdateTicketStatusRequest request, CancellationToken ct)
+    {
+        await EnsureRepairWorkerAsync(ticket, ct);
+        if (ticket.Status != TicketStatus.InProgress)
+        {
+            throw new BusinessRuleException($"Cannot transition ticket directly from {ticket.Status} to PendingVerification");
+        }
+
+        // BE-REQ-204 (supersede FR-014): bắt buộc >= 1 ảnh Before và >= 1 ảnh After trong MaintenanceProofs.
+        var proofTypes = await _db.MaintenanceProofs
+            .Where(p => p.TicketId == ticket.Id && !p.IsDeleted)
+            .Select(p => p.ProofType)
+            .Distinct()
+            .ToListAsync(ct);
+        if (!proofTypes.Contains(MaintenanceProof.ProofTypeBefore) || !proofTypes.Contains(MaintenanceProof.ProofTypeAfter))
+        {
+            throw new BusinessRuleException("REPAIR_PROOF_BEFORE_AFTER_REQUIRED", "Both before-repair and after-repair photos are required before verification.");
+        }
+
+        var now = DateTime.UtcNow;
+        ticket.RootCause = MaintenanceTicketV3Rules.ValidateRootCause(request.RootCause);
+        ticket.CorrectiveAction = MaintenanceTicketV3Rules.ValidateCorrectiveAction(request.CorrectiveAction);
+        ticket.ExecutionMethod = MaintenanceTicketV3Rules.ValidateExecutionMethod(request.ExecutionMethod);
+        ticket.ActualCompletedAt = MaintenanceTicketV3Rules.ValidateActualCompletedAt(request.ActualCompletedAt, ticket.StartedAt, now);
+
+        var openReworks = await _db.MaintenanceTicketReworks
+            .Where(r => r.TicketId == ticket.Id && !r.IsDeleted && r.ResubmittedAt == null)
+            .ToListAsync(ct);
+        foreach (var rework in openReworks)
+        {
+            rework.ResubmittedAt = now;
+            rework.UpdatedAt = now;
+        }
+
+        ticket.Status = TicketStatus.PendingVerification;
+        NotifyTicketParty(ticket.ManagerId, ticket, "MAINTENANCE_PENDING_VERIFICATION", "Phiếu bảo trì chờ nghiệm thu",
+            $"Phiếu {ticket.TicketCode} đã có minh chứng trước/sau và báo cáo kỹ thuật, chờ bạn nghiệm thu.");
+    }
+
+    private async Task CancelTicketWithGuardAsync(MaintenanceTicket ticket, UpdateTicketStatusRequest request, CancellationToken ct)
+    {
+        if (!IsManagerOrAdmin())
+        {
+            throw new ForbiddenException("TICKET_CANCEL_REQUIRES_MANAGER: Only a Manager or SystemAdmin can cancel a ticket.");
+        }
+        await EnsureManagerTicketScopeAsync(ticket, ct);
+        // Chỉ hủy khi chưa ai bắt đầu sửa; giữ nguyên DetectedAnomaly Confirmed để tạo phiếu mới.
+        if (ticket.Status is not (TicketStatus.Open or TicketStatus.Assigned))
+        {
+            throw new BusinessRuleException("TICKET_CANCEL_NOT_ALLOWED",
+                $"Only Open or Assigned tickets can be cancelled; current status is '{ticket.Status}'.");
+        }
+        var rawReason = request.CancelReason ?? request.Reason;
+        if (string.IsNullOrWhiteSpace(rawReason))
+        {
+            throw new BusinessRuleException("CANCEL_REASON_REQUIRED", "A reason is required to cancel a maintenance ticket.");
+        }
+        var trimmed = rawReason.Trim();
+        if (trimmed.Length > MaxCancelReasonLength)
+        {
+            throw new BusinessRuleException("CANCEL_REASON_TOO_LONG", $"The cancel reason is limited to {MaxCancelReasonLength} characters.");
+        }
+        CancelTicket(ticket, trimmed);
+    }
+
     public async Task<MaintenanceProofDto> UploadProofAsync(Guid ticketId, IFormFile file, string? technicianNotes, string? proofType = null, CancellationToken ct = default)
     {
         var ticket = await _db.MaintenanceTickets.FirstOrDefaultAsync(t => t.Id == ticketId && !t.IsDeleted, ct);
@@ -478,7 +562,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new NotFoundException("Maintenance ticket not found");
         }
 
-        EnsureRepairWorker(ticket);
+        await EnsureRepairWorkerAsync(ticket, ct);
         EnsureTicketEditable(ticket);
 
         if (file == null || file.Length == 0 || file.Length > 50 * 1024 * 1024)
@@ -537,6 +621,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             Id = proof.Id,
             TicketId = proof.TicketId,
             UploadedBy = proof.UploadedBy,
+            ProofType = proof.ProofType,
             FileUrl = proof.FileUrl,
             AfterRepairImageUrl = proof.ProofType == MaintenanceProof.ProofTypeAfter ? proof.FileUrl : string.Empty,
             TechnicianNotes = proof.TechnicianNotes,
@@ -544,65 +629,12 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         };
     }
 
-    public async Task<MaterialLogDto> LogMaterialAsync(Guid ticketId, LogMaterialRequest request, CancellationToken ct = default)
+    public Task<MaintenanceTicketDto> CloseTicketAsync(Guid ticketId, CancellationToken ct = default) =>
+        CloseTicketAsync(ticketId, null, ct);
+
+    public async Task<MaintenanceTicketDto> CloseTicketAsync(Guid ticketId, CloseMaintenanceTicketRequest? request, CancellationToken ct = default)
     {
-        var ticket = await _db.MaintenanceTickets.FirstOrDefaultAsync(t => t.Id == ticketId && !t.IsDeleted, ct);
-        if (ticket == null)
-        {
-            throw new NotFoundException("Maintenance ticket not found");
-        }
-
-        EnsureRepairWorker(ticket);
-        EnsureTicketEditable(ticket);
-
-        if (string.IsNullOrWhiteSpace(request.ComponentName) || string.IsNullOrWhiteSpace(request.Unit))
-        {
-            throw new BusinessRuleException("componentName and unit are required");
-        }
-
-        if (request.QuantityUsed <= 0)
-        {
-            throw new BusinessRuleException("quantityUsed must be greater than 0");
-        }
-
-        var material = new MaterialLog
-        {
-            Id = Guid.NewGuid(),
-            TicketId = ticket.Id,
-            LoggedBy = _currentUser.UserId != Guid.Empty ? _currentUser.UserId : ticket.TechnicianId ?? ticket.ManagerId,
-            ComponentName = request.ComponentName,
-            ComponentCode = request.ComponentCode ?? "",
-            QuantityUsed = request.QuantityUsed,
-            Unit = request.Unit,
-            FieldObservations = request.FieldObservations ?? "",
-            LoggedAt = DateTime.UtcNow,
-            CreatedAt = DateTime.UtcNow,
-            IsDeleted = false
-        };
-
-        _db.MaterialLogs.Add(material);
-        await AddTicketEventAsync(ticket, MaintenanceTicketRealtimeEvent.MaterialLogged, ct);
-        await _db.SaveChangesAsync(ct);
-
-        return new MaterialLogDto
-        {
-            Id = material.Id,
-            TicketId = material.TicketId,
-            LoggedBy = material.LoggedBy,
-            ComponentName = material.ComponentName,
-            ComponentCode = material.ComponentCode,
-            QuantityUsed = material.QuantityUsed,
-            Unit = material.Unit,
-            FieldObservations = material.FieldObservations,
-            LoggedAt = material.LoggedAt
-        };
-    }
-
-    public async Task<MaintenanceTicketDto> CloseTicketAsync(Guid ticketId, CancellationToken ct = default)
-    {
-        var ticket = await _db.MaintenanceTickets
-            .Include(t => t.MaintenanceProofs)
-            .Include(t => t.MaterialLogs)
+        var ticket = await TicketsForCommandQuery()
             .FirstOrDefaultAsync(t => t.Id == ticketId && !t.IsDeleted, ct);
 
         if (ticket == null)
@@ -617,13 +649,20 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             throw new BusinessRuleException("TICKET_NOT_PENDING_VERIFICATION", $"Cannot close ticket from status '{ticket.Status}'. Must be in PendingVerification.");
         }
 
-        var hasProof = await _db.MaintenanceProofs.AnyAsync(p => p.TicketId == ticketId && !p.IsDeleted, ct);
-        if (!hasProof)
+        var verificationNotes = MaintenanceTicketV3Rules.ValidateVerificationNotes(request?.VerificationNotes);
+
+        var proofTypes = await _db.MaintenanceProofs
+            .Where(p => p.TicketId == ticketId && !p.IsDeleted)
+            .Select(p => p.ProofType)
+            .Distinct()
+            .ToListAsync(ct);
+        if (!proofTypes.Contains(MaintenanceProof.ProofTypeBefore) || !proofTypes.Contains(MaintenanceProof.ProofTypeAfter))
         {
-            throw new BusinessRuleException("Cannot close ticket without repair proof photo");
+            throw new BusinessRuleException("REPAIR_PROOF_BEFORE_AFTER_REQUIRED", "Both before-repair and after-repair photos are required before closing a ticket.");
         }
 
         var oldStatus = ticket.Status.ToString();
+        ticket.VerificationNotes = verificationNotes;
         ticket.Status = TicketStatus.Closed;
         NotifyTicketParty(ticket.TechnicianId, ticket, "MAINTENANCE_CLOSED", "Phiếu bảo trì đã đóng",
             $"Phiếu {ticket.TicketCode} đã được nghiệm thu và đóng.");
@@ -631,6 +670,8 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         ticket.UpdatedAt = DateTime.UtcNow;
 
         await AddTicketEventAsync(ticket, MaintenanceTicketRealtimeEvent.Closed, ct);
+
+        await ReportSnapshotCapture.CaptureTicketAsync(_db, ticket, _currentUser.UserId, ct);
 
         // Auto-resolve linked anomaly
         var anomaly = await _db.DetectedAnomalies.FirstOrDefaultAsync(a => a.Id == ticket.AnomalyId, ct);
@@ -648,7 +689,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             TableName = "MaintenanceTickets",
             RecordId = ticket.Id,
             ActionType = "TicketClosed",
-            NewValues = JsonSerializer.Serialize(new { ticket.TicketCode, Status = "Resolved", ResolvedAt = ticket.ResolvedAt }),
+            NewValues = JsonSerializer.Serialize(new { ticket.TicketCode, Status = "Resolved", VerificationNotes = verificationNotes, ResolvedAt = ticket.ResolvedAt }),
             OldValues = JsonSerializer.Serialize(new { ticket.TicketCode, Status = oldStatus }),
             IpAddress = _currentUser.IpAddress ?? "",
             UserAgent = _currentUser.UserAgent ?? "",
@@ -668,22 +709,36 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         return MapToDto(ticket);
     }
 
-    public async Task<IReadOnlyList<MaintenanceTicketDto>> GetMyTicketsAsync(CancellationToken ct = default)
-    {
-        var uid = _currentUser.UserId;
-        var tickets = await _db.MaintenanceTickets
+    private IQueryable<MaintenanceTicket> TicketsForCommandQuery() =>
+        _db.MaintenanceTickets
+            .Include(t => t.MaintenanceProofs)
+            .Include(t => t.Reworks)
+            .Where(t => !t.IsDeleted);
+
+    private IQueryable<MaintenanceTicket> TicketsWithDetailsQuery() =>
+        _db.MaintenanceTickets
             .Include(t => t.Anomaly!)
                 .ThenInclude(a => a.Tower)
+            .Include(t => t.Anomaly!)
+                .ThenInclude(a => a.Span!)
+                    .ThenInclude(s => s.TransmissionLine)
+            .Include(t => t.Anomaly!)
+                .ThenInclude(a => a.Category)
+            .Include(t => t.Anomaly!)
+                .ThenInclude(a => a.Media)
+            .Include(t => t.Manager)
             .Include(t => t.Technician)
             .Include(t => t.MaintenanceProofs)
-            .Include(t => t.MaterialLogs)
+            .Include(t => t.Reworks)
+                .ThenInclude(r => r.RequestedBy)
             .AsSplitQuery()
-            .Where(t => !t.IsDeleted && (t.TechnicianId == uid ||
-                (t.TechnicianId == null && t.Status == TicketStatus.Open && _db.MissionAssignments.Any(a =>
-                    a.UserId == uid && a.AssignmentRole == MissionAssignment.TechnicianRole &&
-                    a.Status == MissionAssignmentStatus.Active && !a.IsDeleted &&
-                    a.MissionId == t.Anomaly!.Media!.MissionId))))
+            .Where(t => !t.IsDeleted);
+
+    public async Task<IReadOnlyList<MaintenanceTicketDto>> GetMyTicketsAsync(CancellationToken ct = default)
+    {
+        var tickets = await ReadableTickets(TicketsWithDetailsQuery(), myQueue: true)
             .OrderByDescending(t => t.CreatedAt)
+            .ThenByDescending(t => t.Id)
             .ToListAsync(ct);
 
         return tickets.Select(MapToDto).ToList();
@@ -691,33 +746,10 @@ public class MaintenanceTicketService : IMaintenanceTicketService
 
     public async Task<PagedTicketsDto> GetTicketsAsync(int pageIndex, int pageSize, string? status, string? priority, string? search = null, CancellationToken ct = default)
     {
-        var query = _db.MaintenanceTickets
-            .Include(t => t.Anomaly!)
-                .ThenInclude(a => a.Tower)
-            .Include(t => t.Technician)
-            .Include(t => t.MaintenanceProofs)
-            .Include(t => t.MaterialLogs)
-            .AsSplitQuery()
-            .Where(t => !t.IsDeleted);
+        pageIndex = Math.Max(0, pageIndex);
+        pageSize = Math.Clamp(pageSize, 1, 100);
 
-        // Spec §4 v2.1: SystemAdmin thấy mọi phiếu; Technician thấy phiếu được giao; Manager thấy phiếu trong vùng
-        // (vùng theo cột điện của defect, defect chưa gắn cột thì theo vùng nhiệm vụ). Manager phụ trách không được ngoại lệ.
-        if (!RegionScope.IsSystemAdmin(_currentUser))
-        {
-            var uid = _currentUser.UserId;
-            var isManager = RegionScope.HasRole(_currentUser, UserRoles.Manager);
-            var isTechnician = RegionScope.HasRole(_currentUser, UserRoles.Technician);
-            var regionIds = RegionScope.RegionIds(_db, uid);
-            query = query.Where(t => t.TechnicianId == uid ||
-                (isTechnician && t.TechnicianId == null && t.Status == TicketStatus.Open &&
-                    _db.MissionAssignments.Any(a => a.UserId == uid &&
-                        a.AssignmentRole == MissionAssignment.TechnicianRole &&
-                        a.Status == MissionAssignmentStatus.Active && !a.IsDeleted &&
-                        a.MissionId == t.Anomaly!.Media!.MissionId)) || (isManager && (
-                (t.Anomaly!.TowerId != null && regionIds.Contains(t.Anomaly.Tower!.RegionId)) ||
-                (t.Anomaly!.TowerId == null && t.Anomaly.Media!.Mission!.RegionId != null
-                    && regionIds.Contains(t.Anomaly.Media.Mission.RegionId.Value)))));
-        }
+        var query = ReadableTickets(TicketsWithDetailsQuery());
 
         if (!string.IsNullOrWhiteSpace(status))
         {
@@ -742,17 +774,24 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             query = query.Where(t => t.TicketCode.ToLower().Contains(term) ||
                 t.Description.ToLower().Contains(term) ||
                 (t.Anomaly!.Tower != null && t.Anomaly.Tower.TowerCode.ToLower().Contains(term)) ||
+                (t.Anomaly!.Span != null && t.Anomaly.Span.SpanCode.ToLower().Contains(term)) ||
                 (t.Technician != null && t.Technician.FullName.ToLower().Contains(term)));
         }
 
         var total = await query.CountAsync(ct);
-        var skip = Math.Max(0, pageIndex) * Math.Max(1, pageSize);
-        var items = await query.OrderByDescending(t => t.CreatedAt).Skip(skip).Take(pageSize).ToListAsync(ct);
+        var skip = pageIndex * pageSize;
+        var items = await query
+            .OrderByDescending(t => t.CreatedAt)
+            .ThenByDescending(t => t.Id)
+            .Skip(skip)
+            .Take(pageSize)
+            .ToListAsync(ct);
 
         return new PagedTicketsDto
         {
             Items = items.Select(MapToDto).ToList(),
             TotalCount = total,
+            Page = pageIndex + 1,
             PageIndex = pageIndex,
             PageSize = pageSize
         };
@@ -760,32 +799,15 @@ public class MaintenanceTicketService : IMaintenanceTicketService
 
     public async Task<MaintenanceTicketDto> GetTicketByIdAsync(Guid ticketId, CancellationToken ct = default)
     {
-        var ticket = await _db.MaintenanceTickets
-            .Include(t => t.Anomaly!)
-                .ThenInclude(a => a.Tower)
-            .Include(t => t.Anomaly!)
-                .ThenInclude(a => a.Category)
-            .Include(t => t.Anomaly!)
-                .ThenInclude(a => a.Media)
-            .Include(t => t.Manager)
-            .Include(t => t.Technician)
-            .Include(t => t.MaintenanceProofs)
-            .Include(t => t.MaterialLogs)
-            .AsSplitQuery()
-            .FirstOrDefaultAsync(t => t.Id == ticketId && !t.IsDeleted, ct);
+        var ticket = await ReadableTickets(TicketsWithDetailsQuery())
+            .FirstOrDefaultAsync(t => t.Id == ticketId, ct);
 
         if (ticket == null)
         {
             throw new NotFoundException("Maintenance ticket not found");
         }
 
-        await EnsureTicketAccessAsync(ticket, ct);
-
         var dto = MapToDto(ticket);
-        if (ticket.Anomaly?.Tower != null)
-        {
-            dto.Tower = new { ticket.Anomaly.Tower.Id, ticket.Anomaly.Tower.TowerCode, ticket.Anomaly.Tower.TowerType, ticket.Anomaly.Tower.RegionId };
-        }
         if (ticket.Anomaly != null)
         {
             var a = ticket.Anomaly;
@@ -793,9 +815,12 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             {
                 a.Id,
                 a.ValidationStatus,
+                a.TargetAssetType,
+                a.TowerId,
+                a.SpanId,
                 a.ConfidenceScore,
                 a.MediaId,
-                a.Media?.MissionId,
+                MissionId = a.Media?.MissionId ?? ticket.MissionId,
                 CategoryCode = a.Category?.CategoryCode,
                 CategoryName = a.Category?.CategoryName,
                 a.Category?.IsEmergencyClass,
@@ -806,14 +831,6 @@ public class MaintenanceTicketService : IMaintenanceTicketService
                 a.ValidatedAt
             };
         }
-        if (ticket.Manager != null)
-        {
-            dto.Manager = new { ticket.Manager.Id, ticket.Manager.Email, FullName = ticket.Manager.FullName, Username = ticket.Manager.Email };
-        }
-        if (ticket.Technician != null)
-        {
-            dto.Technician = new { ticket.Technician.Id, ticket.Technician.Email, FullName = ticket.Technician.FullName, Username = ticket.Technician.Email };
-        }
 
         return dto;
     }
@@ -823,7 +840,7 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             string.Equals(r, UserRoles.Manager, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(r, UserRoles.SystemAdmin, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Proofs and materials belong to the repair, so they are only accepted while the ticket is open for work.</summary>
+    /// <summary>Proofs belong to the repair, so they are only accepted while the ticket is open for work.</summary>
     private static void EnsureTicketEditable(MaintenanceTicket ticket)
     {
         if (ticket.Status is TicketStatus.Closed or TicketStatus.Cancelled)
@@ -833,28 +850,21 @@ public class MaintenanceTicketService : IMaintenanceTicketService
     }
 
     /// <summary>Chỉ Technician được giao phiếu được sửa chữa và gửi nghiệm thu.</summary>
-    private void EnsureRepairWorker(MaintenanceTicket ticket)
+    private async Task EnsureRepairWorkerAsync(MaintenanceTicket ticket, CancellationToken ct)
     {
-        if (!RegionScope.IsSystemAdmin(_currentUser) &&
-            RegionScope.HasRole(_currentUser, UserRoles.Technician) &&
-            ticket.TechnicianId == _currentUser.UserId)
-            return;
-        throw new ForbiddenException("TICKET_WORK_REQUIRES_TECHNICIAN");
+        if (RegionScope.IsSystemAdmin(_currentUser) || !RegionScope.HasRole(_currentUser, UserRoles.Technician) ||
+            ticket.TechnicianId != _currentUser.UserId)
+            throw new ForbiddenException("TICKET_WORK_REQUIRES_TECHNICIAN");
+        if (!await RegionScope.IsGrantedAsync(_db, _currentUser, await TicketRegionIdAsync(ticket, ct), ct))
+            throw new ForbiddenException("TICKET_REGION_SCOPE_REQUIRED");
     }
-
-    /// <summary>Vùng của phiếu: theo cột điện của defect; defect chưa gắn cột thì theo vùng của nhiệm vụ.</summary>
-    private Task<Guid?> AnomalyRegionIdAsync(Guid anomalyId, CancellationToken ct) =>
-        _db.DetectedAnomalies
-            .Where(a => a.Id == anomalyId)
-            .Select(a => a.Tower != null ? (Guid?)a.Tower.RegionId : a.Media!.Mission!.RegionId)
-            .FirstOrDefaultAsync(ct);
 
     /// <summary>Manager chỉ thao tác phiếu trong vùng của mình, kể cả phiếu mình phụ trách (spec §4 v2.1).</summary>
     private async Task<bool> IsManagerOfTicketAsync(MaintenanceTicket ticket, CancellationToken ct)
     {
         if (!RegionScope.HasRole(_currentUser, UserRoles.Manager))
             return false;
-        return await RegionScope.IsGrantedAsync(_db, _currentUser, await AnomalyRegionIdAsync(ticket.AnomalyId, ct), ct);
+        return await RegionScope.IsGrantedAsync(_db, _currentUser, await TicketRegionIdAsync(ticket, ct), ct);
     }
 
     /// <summary>Giao / đóng phiếu: SystemAdmin hoặc Manager của vùng.</summary>
@@ -865,24 +875,24 @@ public class MaintenanceTicketService : IMaintenanceTicketService
         throw new ForbiddenException("TICKET_REGION_SCOPE_REQUIRED");
     }
 
-    /// <summary>
-    /// Xem / xử lý phiếu: SystemAdmin, Technician được giao phiếu, hoặc Manager của vùng.
-    /// Quyền theo trạng thái (trả lại, đóng, hủy) vẫn kiểm tra riêng trong UpdateTicketStatusAsync.
-    /// </summary>
-    private async Task EnsureTicketAccessAsync(MaintenanceTicket ticket, CancellationToken ct)
+    private IQueryable<MaintenanceTicket> ReadableTickets(IQueryable<MaintenanceTicket> tickets, bool myQueue = false) =>
+        new GeographicAccessFilter(_db, _currentUser).ApplyToTickets(tickets, myQueue);
+
+    private Task<Guid?> TicketRegionIdAsync(MaintenanceTicket ticket, CancellationToken ct) =>
+        ResolveTicketRegionIdAsync(ticket.AnomalyId, ticket.MissionId, ct);
+
+    /// <summary>Khi lỗi chưa có neo tài sản, phiếu dùng vùng của nhiệm vụ ghi trên phiếu.</summary>
+    private async Task<Guid?> ResolveTicketRegionIdAsync(Guid anomalyId, Guid? missionId, CancellationToken ct)
     {
-        if (RegionScope.IsSystemAdmin(_currentUser) || ticket.TechnicianId == _currentUser.UserId)
-            return;
-        if (ticket.TechnicianId == null && ticket.Status == TicketStatus.Open &&
-            RegionScope.HasRole(_currentUser, UserRoles.Technician) &&
-            await _db.MissionAssignments.AnyAsync(a => a.UserId == _currentUser.UserId &&
-                a.AssignmentRole == MissionAssignment.TechnicianRole &&
-                a.Status == MissionAssignmentStatus.Active && !a.IsDeleted &&
-                _db.DetectedAnomalies.Any(d => d.Id == ticket.AnomalyId && d.Media != null && d.Media.MissionId == a.MissionId), ct))
-            return;
-        if (await IsManagerOfTicketAsync(ticket, ct))
-            return;
-        throw new ForbiddenException("Technician is not assigned to this ticket");
+        var assetRegionId = await _db.DetectedAnomalies
+            .Where(a => a.Id == anomalyId)
+            .Select(a => (a.Tower != null ? (Guid?)a.Tower.RegionId : null)
+                ?? (a.Span != null && a.Span.TransmissionLine != null ? (Guid?)a.Span.TransmissionLine.RegionId : null))
+            .FirstOrDefaultAsync(ct);
+        if (assetRegionId.HasValue || !missionId.HasValue)
+            return assetRegionId;
+
+        return await _db.Missions.Where(m => m.Id == missionId.Value).Select(m => m.RegionId).FirstOrDefaultAsync(ct);
     }
 
     private static MaintenanceTicketDto MapToDto(MaintenanceTicket t)
@@ -892,20 +902,30 @@ public class MaintenanceTicketService : IMaintenanceTicketService
             Id = t.Id,
             TicketCode = t.TicketCode,
             AnomalyId = t.AnomalyId,
+            MissionId = t.MissionId ?? t.Anomaly?.Media?.MissionId,
+            ProjectId = t.ProjectId ?? t.Anomaly?.Media?.Mission?.ProjectId,
             TowerId = t.Anomaly?.TowerId,
+            SpanId = t.Anomaly?.SpanId,
             ManagerId = t.ManagerId,
             TechnicianId = t.TechnicianId,
             Status = t.Status.ToString(),
             Priority = t.Priority.ToString(),
             Description = t.Description,
+            RootCause = t.RootCause,
+            CorrectiveAction = t.CorrectiveAction,
+            ExecutionMethod = t.ExecutionMethod,
             DueDate = t.DueDate,
             AssignedAt = t.AssignedAt,
             StartedAt = t.StartedAt,
+            ActualCompletedAt = t.ActualCompletedAt,
+            VerificationNotes = t.VerificationNotes,
             ResolvedAt = t.ResolvedAt,
             CreatedAt = t.CreatedAt,
             // Set when the query loaded them (lists and detail), so list rows can show tower and technician.
             Tower = t.Anomaly?.Tower == null ? null : new { t.Anomaly.Tower.Id, t.Anomaly.Tower.TowerCode, t.Anomaly.Tower.TowerType, t.Anomaly.Tower.RegionId },
             Technician = t.Technician == null ? null : new { t.Technician.Id, t.Technician.Email, t.Technician.FullName, Username = t.Technician.Email },
+            Span = t.Anomaly?.Span == null ? null : new { t.Anomaly.Span.Id, t.Anomaly.Span.SpanCode, t.Anomaly.Span.TransmissionLineId },
+            Manager = t.Manager == null ? null : new { t.Manager.Id, t.Manager.Email, FullName = t.Manager.FullName, Username = t.Manager.Email },
             MaintenanceProofs = t.MaintenanceProofs?.Where(p => !p.IsDeleted).Select(p => new MaintenanceProofDto
             {
                 Id = p.Id,
@@ -917,18 +937,20 @@ public class MaintenanceTicketService : IMaintenanceTicketService
                 TechnicianNotes = p.TechnicianNotes,
                 UploadedAt = p.UploadedAt
             }).ToList() ?? new(),
-            MaterialLogs = t.MaterialLogs?.Where(m => !m.IsDeleted).Select(m => new MaterialLogDto
-            {
-                Id = m.Id,
-                TicketId = m.TicketId,
-                LoggedBy = m.LoggedBy,
-                ComponentName = m.ComponentName,
-                ComponentCode = m.ComponentCode,
-                QuantityUsed = m.QuantityUsed,
-                Unit = m.Unit,
-                FieldObservations = m.FieldObservations,
-                LoggedAt = m.LoggedAt
-            }).ToList() ?? new()
+            Reworks = t.Reworks?
+                .Where(r => !r.IsDeleted)
+                .OrderBy(r => r.ReworkNumber)
+                .Select(r => new MaintenanceTicketReworkDto
+                {
+                    Id = r.Id,
+                    TicketId = r.TicketId,
+                    ReworkNumber = r.ReworkNumber,
+                    Reason = r.Reason,
+                    RequestedById = r.RequestedById,
+                    RequestedByName = r.RequestedBy?.FullName,
+                    RequestedAt = r.RequestedAt,
+                    ResubmittedAt = r.ResubmittedAt
+                }).ToList() ?? new()
         };
     }
 

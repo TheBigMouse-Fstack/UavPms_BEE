@@ -11,8 +11,10 @@ using UavPms.OperationsService.Domain.Entities;
 using UavPms.OperationsService.Domain.Enums;
 using UavPms.OperationsService.Domain.Interfaces.Services;
 using UavPms.OperationsService.Infrastructure.Persistence;
+using UavPms.OperationsService.Infrastructure.Authorization;
 using UavPms.Shared.Contracts.Constants;
 using UavPms.Shared.Contracts.Events;
+using UavPms.Shared.Contracts.Media;
 using UavPms.OperationsService.Application.Features.Missions.DTOs;
 
 namespace UavPms.OperationsService.Infrastructure.Services;
@@ -71,6 +73,10 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task ConfirmAssetsAsync(Guid missionId, string boundaryWkt, IReadOnlyCollection<Guid> towerIds, CancellationToken ct)
     {
         var mission = await ManagedMission(missionId, ct); RequirePreExecution(mission);
+        // Q3 = A (BE-REQ-005 FR-006): sau Dispatch (rời Draft) khóa cứng targets để giữ nguyên cột khóa & snapshot MissionSpans.
+        if (mission.Status != MissionStatus.Draft)
+            throw new BusinessRuleException(ConflictErrorCodes.MissionLockedAfterDispatch,
+                "Không thể sửa danh sách cột mục tiêu sau khi nhiệm vụ đã được điều phối.");
         if (towerIds.Count == 0) throw new BusinessRuleException("MISSION_TARGET_REQUIRED");
         var distinct = towerIds.Distinct().ToArray(); if (distinct.Length != towerIds.Count) throw new BusinessRuleException("DUPLICATE_TOWER");
         var regionId = mission.RegionId ?? throw new BusinessRuleException("MISSION_REGION_REQUIRED");
@@ -311,16 +317,17 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<MissionCheckIn> CheckInAsync(Guid missionId, double? latitude, double? longitude, CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         if (mission.Status != MissionStatus.Confirmed)
             throw new BusinessRuleException("CHECK_IN_INVALID_STATE");
 
-        var assignment = mission.Assignments.SingleOrDefault(x => x.UserId == _current.UserId && x.Status == MissionAssignmentStatus.Active);
+        var assignment = mission.ActiveAssignments().FirstOrDefault(x =>
+            x.UserId == _current.UserId && x.HasRole(MissionAssignment.InspectorRole));
         if (assignment == null)
             throw new ForbiddenException("USER_NOT_ASSIGNED");
 
         // Chỉ Inspector (người bay tại hiện trường) check-in tại cột số 1; Analyst/Technician làm việc tại văn phòng.
-        if (!assignment.HasRole(MissionAssignment.InspectorRole))
+        if (!IsGlobal && !RegionScope.HasRole(_current, UserRoles.Inspector))
             throw new ForbiddenException("CHECK_IN_INSPECTOR_ONLY");
 
         if (assignment.ResponseStatus != MissionAssignmentResponse.Accepted)
@@ -394,7 +401,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<MissionAssignment> AcceptAssignmentAsync(Guid missionId, CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         var (assignment, changed, allConfirmed) = AcceptCurrentUser(mission);
         if (!changed) return assignment;
         // Spec Luồng 5: Manager nhận một thông báo cho mỗi lần nhận. Người cuối cùng thì AcceptCurrentUser đã báo
@@ -429,9 +436,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         if (string.IsNullOrWhiteSpace(reason))
             throw new BusinessRuleException("POSTPONE_REASON_REQUIRED", "A reason must be provided when postponing an assignment.");
 
-        var mission = await AccessibleMission(missionId, ct, true);
-        var assignment = mission.ActiveAssignments().SingleOrDefault(x => x.UserId == _current.UserId)
-            ?? throw new NotFoundException("MissionAssignment", _current.UserId);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
+        var assignment = RequireOwnAssignment(mission);
         RequireRespondableState(mission);
 
         assignment.ResponseStatus = MissionAssignmentResponse.Postponed;
@@ -479,7 +485,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
 
     public async Task StartAsync(Guid missionId, CancellationToken ct)
     {
-        var m = await AccessibleMission(missionId, ct, true);
+        var m = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
 
         // FR-008: chỉ chạy một lần từ Ready (mọi Inspector đã check-in); Confirmed chưa đủ điều kiện bay.
         if (m.Status != MissionStatus.Ready || m.StartedAt != null)
@@ -560,7 +566,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     /// </summary>
     public async Task<MissionTargetProgressDto> RecordTargetProgressAsync(Guid missionId, Guid towerId, string status, string? skipReason, CancellationToken ct)
     {
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         if (mission.Status != MissionStatus.InProgress)
             throw new BusinessRuleException("INVALID_MISSION_STATE", $"Chỉ ghi tiến độ cột khi nhiệm vụ đang bay (hiện tại: {mission.Status}).");
         EnsureAssignedInspectorOrAdmin(mission);
@@ -659,8 +665,25 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
 
     public async Task CompleteAsync(Guid missionId, CancellationToken ct)
     {
-        var m = await AccessibleMission(missionId, ct, true);
+        var m = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         EnsureAssignedInspectorOrManager(m);
+        if (m.Status == MissionStatus.InProgress)
+        {
+            // Bổ sung FR-008 (BE-REQ-205): yêu cầu >= 1 media hoàn tất AI hoặc đã được Analyst thẩm định; ngược lại chặn 409.
+            var hasCompletedOrReviewedMedia = await _db.InspectionMedia
+                .AsNoTracking()
+                .AnyAsync(media => !media.IsDeleted
+                                   && media.MissionId == m.Id
+                                   && (media.AiProcessingStatus == InspectionMediaStates.AiCompleted
+                                       || media.ReviewStatus != InspectionMediaStates.ReviewPending),
+                    ct);
+            if (!hasCompletedOrReviewedMedia)
+            {
+                throw new BusinessRuleException(
+                    ConflictErrorCodes.MissionCompleteRequiresMediaOrReview,
+                    "Nhiệm vụ phải có ít nhất 1 media đã hoàn tất AI hoặc được Analyst thẩm định trước khi hoàn tất; nếu không hãy hủy nhiệm vụ kèm lý do.");
+            }
+        }
         try
         {
             m.Complete();
@@ -674,9 +697,32 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         await MissionResourceGuard.ReleaseUavAsync(_db, m.UavId, m.Id, ct);
         await MissionResourceGuard.EndActiveBookingsAsync(_db, m.Id, ResourceBookingStatus.Released, ct);
 
+        // Q1 = A: đồng bộ trạng thái cột đã xác nhận kiểm tra sang InspectionProjectTowers khi đóng Mission.
+        if (m.ProjectId.HasValue)
+        {
+            var inspectedTowerIds = m.MissionTargets
+                .Where(t => !t.IsDeleted && t.InspectionStatus == MissionTargetInspectionStatus.Inspected)
+                .Select(t => t.TowerId)
+                .Distinct()
+                .ToList();
+            if (inspectedTowerIds.Count > 0)
+            {
+                var projectTowers = await _db.InspectionProjectTowers
+                    .Where(pt => pt.ProjectId == m.ProjectId.Value && inspectedTowerIds.Contains(pt.TowerId))
+                    .ToListAsync(ct);
+                var confirmedAt = m.EndedAt ?? DateTime.UtcNow;
+                foreach (var pt in projectTowers)
+                {
+                    pt.IsInspected = true;
+                    pt.LastConfirmedAt ??= confirmedAt;
+                }
+            }
+        }
+
         // Tự lưu MissionFlightLog từ telemetry tích lũy trên RAM nếu chưa có flight log upload tay.
         await TrySaveFlightLogFromTelemetryAsync(m, ct);
 
+        await ReportSnapshotCapture.CaptureMissionAsync(_db, m, _current.UserId, ct);
         Audit(m.Id, "MISSION_COMPLETED");
         await SaveConcurrency(ct);
 
@@ -753,12 +799,10 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<Mission> ConfirmMissionAsync(Guid missionId, string? reason, CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
 
-        // /confirm is the caller's acceptance of their own assignment (BR-30): it never jumps the mission state.
-        if (!mission.ActiveAssignments().Any(x => x.UserId == _current.UserId))
-            throw new ForbiddenException("USER_NOT_ASSIGNED");
-        var (_, changed, _) = AcceptCurrentUser(mission);
+        // /confirm chỉ xác nhận phân công Inspector; các vai trò khác dùng /assignments/accept.
+        var (_, changed, _) = AcceptCurrentUser(mission, MissionAssignment.InspectorRole);
         if (!changed)
             return mission;
 
@@ -1132,6 +1176,9 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<Mission> CancelMissionAsync(Guid missionId, string? reason, CancellationToken ct)
     {
         var mission = await ManagedMission(missionId, ct, true);
+        if (mission.Status == MissionStatus.InProgress && string.IsNullOrWhiteSpace(reason))
+            throw new BusinessRuleException(MissionCodes.CancelReasonRequired, "Bắt buộc nhập lý do khi hủy nhiệm vụ đang thực hiện (InProgress).");
+
         // Nháp chưa gửi xác nhận thì thành viên chưa được báo, nên hủy nháp cũng không báo họ.
         var wasDraft = mission.Status == MissionStatus.Draft;
         try
@@ -1292,7 +1339,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         if (string.IsNullOrWhiteSpace(message))
             throw new BusinessRuleException("MESSAGE_REQUIRED", "Tin nhắn không được để trống.");
 
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
+        EnsureAssignedInspectorOrManager(mission);
 
         var isManager = _current.Roles.Contains(UserRoles.Manager, StringComparer.OrdinalIgnoreCase)
                      || _current.Roles.Contains(UserRoles.SystemAdmin, StringComparer.OrdinalIgnoreCase);
@@ -1419,8 +1467,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         var anomaliesQuery = _db.DetectedAnomalies
             .Include(a => a.Category)
             .Include(a => a.Tower)
-            .Include(a => a.EmergencyAlerts)
-            .Where(a => mediaIds.Contains(a.MediaId) && a.SupersededById == null && !a.IsDeleted);
+            .Include(a => a.Span)
+            .Where(a => a.MediaId.HasValue && mediaIds.Contains(a.MediaId.Value) && a.SupersededById == null && !a.IsDeleted);
 
         if (!string.IsNullOrWhiteSpace(status))
         {
@@ -1439,18 +1487,21 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
             }
         }
 
+        var anomalies = await anomaliesQuery.OrderByDescending(a => a.CreatedAt).ToListAsync(ct);
         if (isEmergency.HasValue)
         {
-            anomaliesQuery = anomaliesQuery.Where(a => (a.Category != null && a.Category.IsEmergencyClass == isEmergency.Value) || a.EmergencyAlerts.Any() == isEmergency.Value);
+            anomalies = anomalies.Where(a => a.IsEmergencySeverity() == isEmergency.Value).ToList();
         }
-
-        var anomalies = await anomaliesQuery.OrderByDescending(a => a.CreatedAt).ToListAsync(ct);
 
         var results = new List<MissionDetectionDto>(anomalies.Count);
         foreach (var a in anomalies)
         {
-            mediaMap.TryGetValue(a.MediaId, out var media);
-            var isEmerg = (a.Category != null && a.Category.IsEmergencyClass) || a.EmergencyAlerts.Any();
+            InspectionMedia? media = null;
+            if (a.MediaId.HasValue)
+            {
+                mediaMap.TryGetValue(a.MediaId.Value, out media);
+            }
+            var isEmerg = a.IsEmergencySeverity();
             var detStatus = string.Equals(a.ValidationStatus, "Confirmed", StringComparison.OrdinalIgnoreCase) || string.Equals(a.ValidationStatus, "Approved", StringComparison.OrdinalIgnoreCase)
                 ? "Approved"
                 : (string.Equals(a.ValidationStatus, "Rejected", StringComparison.OrdinalIgnoreCase) ? "Rejected" : "Pending");
@@ -1459,7 +1510,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
             {
                 Id = a.Id.ToString(),
                 MissionId = missionId.ToString(),
-                MediaId = a.MediaId.ToString(),
+                MediaId = a.MediaId?.ToString() ?? string.Empty,
                 Title = !string.IsNullOrWhiteSpace(a.Category?.CategoryName) ? a.Category.CategoryName : "Khuyết tật thiết bị",
                 Confidence = a.ConfidenceScore <= 1.0 ? Math.Round(a.ConfidenceScore * 100, 1) : Math.Round(a.ConfidenceScore, 1),
                 CategoryCode = a.Category?.CategoryCode ?? "DEF-UNKNOWN",
@@ -1496,7 +1547,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
 
         await RequireReviewMissionDefects(mission, ct);
 
@@ -1515,10 +1566,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
             throw new NotFoundException("DetectedAnomaly", detectionId);
         }
 
-        if (anomaly.Media == null || anomaly.Media.MissionId != missionId)
-        {
-            throw new BusinessRuleException("ANOMALY_MISSION_MISMATCH", $"Khuyết tật '{detectionId}' không thuộc nhiệm vụ '{missionId}'.");
-        }
+        if (anomaly.Media?.MissionId != missionId)
+            throw new NotFoundException("DetectedAnomaly", detectionId);
 
         if (anomaly.SupersededById.HasValue)
         {
@@ -1540,9 +1589,39 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
 
         if (isApproved)
         {
-            // Bất thường phải gắn cột điện trước khi xác nhận (CK_DetectedAnomalies_ConfirmedRequiresTower).
-            anomaly.TowerId ??= request.TowerId ?? anomaly.Media.TowerId
-                ?? throw new BusinessRuleException("TOWER_REQUIRED", "Khuyết tật phải được gắn với cột điện trước khi xác nhận.");
+            // Bất thường phải gắn đúng 1 tài sản Tower XOR Span trước khi xác nhận (BE-REQ-203 supersede FR-012).
+            if (request.SpanId.HasValue && request.TowerId.HasValue)
+                throw new BusinessRuleException("ASSET_XOR_REQUIRED", "Chỉ được gắn một tài sản (Tower hoặc Span) cho khuyết tật.");
+            if (request.SpanId.HasValue)
+            {
+                var spanExists = await _db.Spans.AnyAsync(s => s.Id == request.SpanId.Value && !s.IsDeleted, ct);
+                if (!spanExists)
+                    throw new NotFoundException("Span", request.SpanId.Value);
+                anomaly.SpanId = request.SpanId;
+                anomaly.TowerId = null;
+                anomaly.TargetAssetType = DetectedAnomaly.AssetTypeSpan;
+            }
+            else if (request.TowerId.HasValue)
+            {
+                var towerExists = await _db.Towers.AnyAsync(t => t.Id == request.TowerId.Value && !t.IsDeleted, ct);
+                if (!towerExists)
+                    throw new NotFoundException("Tower", request.TowerId.Value);
+                anomaly.TowerId = request.TowerId;
+                anomaly.SpanId = null;
+                anomaly.TargetAssetType = DetectedAnomaly.AssetTypeTower;
+            }
+            else if (!anomaly.TowerId.HasValue && !anomaly.SpanId.HasValue)
+            {
+                if (anomaly.Media.TowerId.HasValue)
+                {
+                    anomaly.TowerId = anomaly.Media.TowerId;
+                    anomaly.TargetAssetType = DetectedAnomaly.AssetTypeTower;
+                }
+                else
+                {
+                    throw new BusinessRuleException("TOWER_REQUIRED", "Khuyết tật phải được gắn với cột điện hoặc khoảng cột trước khi xác nhận.");
+                }
+            }
 
             anomaly.Confirm(_current.UserId, request.ReviewNotes, request.AnalystFeedbackJson);
 
@@ -1578,6 +1657,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
                         Id = Guid.NewGuid(),
                         TicketCode = $"TKT-{now:yyyyMMdd}-{RandomNumberGenerator.GetInt32(1000, 10000)}",
                         AnomalyId = anomaly.Id,
+                        MissionId = mission.Id,
+                        ProjectId = mission.ProjectId,
                         ManagerId = mission.ManagerId,
                         Status = TicketStatus.Open,
                         Priority = priority,
@@ -1604,22 +1685,6 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
                 throw new BusinessRuleException("REJECT_REASON_REQUIRED", "Cần nhập lý do khi từ chối khuyết tật.");
             anomaly.Reject(_current.UserId, request.ReviewNotes, request.AnalystFeedbackJson);
 
-            // Tự động Resolve các EmergencyAlert đang Open của bất thường bị từ chối (false positive)
-            var activeAlerts = await _db.EmergencyAlerts
-                .Where(a => a.AnomalyId == anomaly.Id && a.Status == "Open" && !a.IsDeleted)
-                .ToListAsync(ct);
-            var now = DateTime.UtcNow;
-            foreach (var activeAlert in activeAlerts)
-            {
-                activeAlert.Status = "Resolved";
-                activeAlert.ResolvedAt = now;
-                activeAlert.ReviewedById = _current.UserId;
-                if (!string.IsNullOrWhiteSpace(request.ReviewNotes))
-                {
-                    activeAlert.Notes = request.ReviewNotes;
-                }
-                activeAlert.UpdatedAt = now;
-            }
         }
 
         Audit(mission.Id, isApproved ? "DETECTION_APPROVED" : "DETECTION_REJECTED");
@@ -1694,7 +1759,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         }
 
         var anomalyIds = await _db.DetectedAnomalies
-            .Where(a => mediaIds.Contains(a.MediaId) && (a.ValidationStatus == "Confirmed" || a.ValidationStatus == "Approved") && !a.IsDeleted)
+            .Where(a => a.MediaId.HasValue && mediaIds.Contains(a.MediaId.Value) && (a.ValidationStatus == "Confirmed" || a.ValidationStatus == "Approved") && !a.IsDeleted)
             .Select(a => a.Id)
             .ToListAsync(ct);
 
@@ -1703,7 +1768,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
             return Array.Empty<MissionMaintenanceTaskDto>();
         }
 
-        var tickets = await _db.MaintenanceTickets
+        var tickets = await new GeographicAccessFilter(_db, _current)
+            .ApplyToTickets(_db.MaintenanceTickets)
             .Include(t => t.Technician)
             .Include(t => t.Anomaly)
                 .ThenInclude(a => a!.Category)
@@ -1799,7 +1865,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, false);
+        var mission = await AccessibleMission(missionId, ct, forWrite: true);
 
         var content = !string.IsNullOrWhiteSpace(request.Content) ? request.Content : request.Message;
         if (string.IsNullOrWhiteSpace(content))
@@ -1808,48 +1874,10 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         }
 
         var actorName = _current.Username ?? "Thành viên";
-        var userAssignment = mission.Assignments.FirstOrDefault(a => a.UserId == _current.UserId && a.Status == MissionAssignmentStatus.Active);
-
-        // Resolve actual valid role for caller
-        string actualRole;
-        if (mission.ManagerId == _current.UserId || _current.Roles.Contains(UserRoles.Manager, StringComparer.OrdinalIgnoreCase))
-        {
-            actualRole = "MANAGER";
-        }
-        else if (userAssignment != null && !string.IsNullOrWhiteSpace(userAssignment.AssignmentRole))
-        {
-            actualRole = userAssignment.AssignmentRole.ToUpperInvariant();
-        }
-        else if (_current.Roles.Contains(UserRoles.Inspector, StringComparer.OrdinalIgnoreCase))
-        {
-            actualRole = "INSPECTOR";
-        }
-        else if (_current.Roles.Contains(UserRoles.Analyst, StringComparer.OrdinalIgnoreCase))
-        {
-            actualRole = "ANALYST";
-        }
-        else if (_current.Roles.Contains(UserRoles.Technician, StringComparer.OrdinalIgnoreCase) ||
-                 _current.Roles.Contains(UserRoles.Technician, StringComparer.OrdinalIgnoreCase))
-        {
-            actualRole = "TECHNICIAN";
-        }
-        else
-        {
-            actualRole = "MEMBER";
-        }
-
-        // Only allow client-specified SenderRole if user actually holds that role
-        var senderRole = actualRole;
-        if (!string.IsNullOrWhiteSpace(request.SenderRole))
-        {
-            var requestedRole = request.SenderRole.Trim().ToUpperInvariant();
-            if (string.Equals(requestedRole, actualRole, StringComparison.OrdinalIgnoreCase) ||
-                _current.Roles.Contains(requestedRole, StringComparer.OrdinalIgnoreCase) ||
-                (userAssignment != null && string.Equals(userAssignment.AssignmentRole, requestedRole, StringComparison.OrdinalIgnoreCase)))
-            {
-                senderRole = requestedRole;
-            }
-        }
+        // Vai trò trên activity lấy từ nhánh đã cấp quyền trên nhiệm vụ.
+        var senderRole = IsGlobal || RegionScope.HasRole(_current, UserRoles.Manager)
+            ? UserRoles.Manager.ToUpperInvariant()
+            : RequireOwnAssignment(mission).AssignmentRole.ToUpperInvariant();
 
         var commLog = new MissionCommunicationLog
         {
@@ -1951,7 +1979,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<MissionFlightLog> UploadFlightLogAsync(Guid missionId, UploadFlightLogRequest request, CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         EnsureAssignedInspectorOrManager(mission);
         if (mission.Status is MissionStatus.Draft or MissionStatus.PendingAcceptance)
             throw new BusinessRuleException("FLIGHT_LOG_INVALID_STATE", "Cannot upload flight log before mission execution starts.");
@@ -2009,7 +2037,7 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     public async Task<IncidentReport> SubmitIncidentReportAsync(Guid missionId, SubmitIncidentReportRequest request, CancellationToken ct)
     {
         await RequireActiveCaller(ct);
-        var mission = await AccessibleMission(missionId, ct, true);
+        var mission = await AccessibleMission(missionId, ct, graph: true, forWrite: true);
         EnsureAssignedInspectorOrManager(mission);
 
         if (string.IsNullOrWhiteSpace(request.IncidentType))
@@ -2146,7 +2174,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         return false;
     }
 
-    private IQueryable<Tower> AssetsForRegion(Guid regionId) => _db.Towers.Where(x => x.RegionId == regionId || x.Region!.ParentId == regionId);
+    private IQueryable<Tower> AssetsForRegion(Guid regionId) =>
+        _db.Towers.Where(x => x.IsActive && (x.RegionId == regionId || x.Region!.ParentId == regionId));
     private static Geometry? ParseBoundarySafe(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
@@ -2182,11 +2211,12 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
         return g;
     }
     private async Task<Mission> ManagedMission(Guid id, CancellationToken ct, bool graph = false) { await RequireActiveCaller(ct); await RequireManageMission(id, ct); return await MissionQuery(graph).SingleOrDefaultAsync(x => x.Id == id, ct) ?? throw new NotFoundException("Mission", id); }
-    private async Task<Mission> AccessibleMission(Guid id, CancellationToken ct, bool graph = false)
+    private async Task<Mission> AccessibleMission(Guid id, CancellationToken ct, bool graph = false, bool forWrite = false)
     {
         await RequireActiveCaller(ct);
-        // Luật xem nhiệm vụ nằm ở MissionScope (tách theo role); nhiệm vụ không tồn tại cũng trả 403 để không lộ id.
-        var visible = await MissionScope.Visible(_db, _current).AnyAsync(x => x.Id == id, ct);
+        // Nhiệm vụ ngoài quyền và ID không tồn tại dùng cùng mã lỗi.
+        var scope = forWrite ? MissionScope.ForWrite(_db, _current) : MissionScope.Visible(_db, _current);
+        var visible = await scope.AnyAsync(x => x.Id == id, ct);
         if (!visible)
             throw new ForbiddenException("MISSION_ACCESS_DENIED");
         return await MissionQuery(graph).SingleAsync(x => x.Id == id, ct);
@@ -2258,10 +2288,14 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
     /// BR-30 acceptance by the caller. A repeated accept returns the assignment unchanged (UC-MF02-07 A2); otherwise
     /// the mission must still be waiting for or holding its team (Table 59).
     /// </summary>
-    private (MissionAssignment Assignment, bool Changed, bool AllConfirmed) AcceptCurrentUser(Mission mission)
+    private MissionAssignment RequireOwnAssignment(Mission mission, string? requiredRole = null) =>
+        mission.ActiveAssignments().FirstOrDefault(a => a.UserId == _current.UserId &&
+            MissionAssignment.IsFieldRole(a.AssignmentRole) && (requiredRole == null || a.HasRole(requiredRole)) && (IsGlobal || RegionScope.HasRole(_current, a.AssignmentRole)))
+        ?? throw new ForbiddenException("USER_NOT_ASSIGNED");
+
+    private (MissionAssignment Assignment, bool Changed, bool AllConfirmed) AcceptCurrentUser(Mission mission, string? requiredRole = null)
     {
-        var assignment = mission.ActiveAssignments().FirstOrDefault(x => x.UserId == _current.UserId)
-            ?? throw new NotFoundException("MissionAssignment", _current.UserId);
+        var assignment = RequireOwnAssignment(mission, requiredRole);
         if (assignment.ResponseStatus == MissionAssignmentResponse.Accepted)
             return (assignment, false, false);
         RequireRespondableState(mission);
@@ -2333,8 +2367,8 @@ public sealed class MissionLifecycleService : IMissionLifecycleService
             return;
 
         var uid = _current.UserId;
-        var isAssigned = (m.PrimaryInspectorId().HasValue && m.PrimaryInspectorId().Value == uid) ||
-                         m.Assignments.Any(a => a.UserId == uid && a.Status == MissionAssignmentStatus.Active);
+        var isAssigned = RegionScope.HasRole(_current, UserRoles.Inspector) &&
+            m.ActiveAssignments().Any(a => a.UserId == uid && a.HasRole(MissionAssignment.InspectorRole));
 
         if (!isAssigned)
             throw new ForbiddenException("USER_NOT_ASSIGNED_TO_MISSION");

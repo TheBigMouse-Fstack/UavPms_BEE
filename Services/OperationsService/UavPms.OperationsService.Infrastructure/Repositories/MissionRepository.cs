@@ -4,6 +4,7 @@ using UavPms.OperationsService.Domain.Interfaces.Repositories;
 using UavPms.OperationsService.Infrastructure.Persistence;
 using UavPms.OperationsService.Domain.Enums;
 using UavPms.OperationsService.Infrastructure.Services;
+using UavPms.Shared.Contracts.Constants;
 
 namespace UavPms.OperationsService.Infrastructure.Repositories;
 
@@ -12,6 +13,11 @@ public class MissionRepository : GenericRepository<Mission>, IMissionRepository
     public MissionRepository(ApplicationDbContext context) : base(context)
     {
     }
+
+    public override async Task<Mission?> GetByIdAsync(Guid id, bool track = true) =>
+        await (track ? ReadQuery : ReadQuery.AsNoTracking())
+            .Include(m => m.Project)
+            .FirstOrDefaultAsync(m => m.Id == id);
 
     public async Task<(IReadOnlyList<Mission> Items, int TotalCount)> GetMissionsPagedAsync(
         int page,
@@ -26,6 +32,7 @@ public class MissionRepository : GenericRepository<Mission>, IMissionRepository
         var query = MissionScope.Operational(_context, _context.CurrentUser)
             .Include(m => m.Assignments.Where(a => a.Status == MissionAssignmentStatus.Active)).ThenInclude(a => a.User)
             .Include(m => m.PriorityDefects).ThenInclude(p => p.Category)
+            .Include(m => m.Project)
             .Include(m => m.Region)
             .Include(m => m.Manager)
             .AsQueryable();
@@ -92,14 +99,20 @@ public class MissionRepository : GenericRepository<Mission>, IMissionRepository
     public async Task<IReadOnlyList<Mission>> GetMissionsByAssignedUserAsync(Guid userId)
     {
         // Người tạo nhiệm vụ đã mất vùng thì không còn thấy nhiệm vụ đó (không bypass phạm vi vùng).
-        return await MissionScope.Operational(_context, _context.CurrentUser)
+        var current = _context.CurrentUser;
+        var roles = current?.Roles ?? Array.Empty<string>();
+        var assignedIds = MissionScope.AssignedMissionIds(_context, userId, roles);
+        var readsManaged = RegionScope.HasRole(roles, UserRoles.Manager) || RegionScope.HasRole(roles, UserRoles.SystemAdmin);
+        return await MissionScope.Operational(_context, current)
             .AsNoTracking()
             .Include(m => m.PriorityDefects).ThenInclude(p => p.Category)
             .Include(m => m.Manager)
             .Include(m => m.Uav)
+            .Include(m => m.Project)
             .Include(m => m.Region)
             .Include(m => m.Assignments.Where(a => a.Status == MissionAssignmentStatus.Active)).ThenInclude(a => a.User)
-            .Where(m => m.Assignments.Any(a => a.UserId == userId && a.Status == MissionAssignmentStatus.Active) || m.ManagerId == userId)
+            .Where(m => (m.Status != MissionStatus.Draft && assignedIds.Contains(m.Id)) ||
+                (readsManaged && m.ManagerId == userId && m.RegionId != null))
             .OrderByDescending(m => m.CreatedAt)
             .ToListAsync();
     }
@@ -111,12 +124,13 @@ public class MissionRepository : GenericRepository<Mission>, IMissionRepository
             .Include(m => m.PriorityDefects).ThenInclude(p => p.Category)
             .Include(m => m.Manager)
             .Include(m => m.Uav)
+            .Include(m => m.Project)
             .Include(m => m.Region)
-            .Include(m => m.Schedule)
             .Include(m => m.Assignments).ThenInclude(a => a.User)
             .Include(m => m.CheckIns)
             .Include(m => m.MissionTargets)
                 .ThenInclude(t => t.Tower)
+            .Include(m => m.MissionSpans.Where(s => !s.IsDeleted))
             .FirstOrDefaultAsync(m => m.Id == id);
     }
 

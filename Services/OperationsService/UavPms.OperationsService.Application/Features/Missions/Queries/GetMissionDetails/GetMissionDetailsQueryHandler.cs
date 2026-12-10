@@ -47,10 +47,13 @@ public class GetMissionDetailsQueryHandler : IRequestHandler<GetMissionDetailsQu
             InspectorEmail = mission.PrimaryInspector()?.Email ?? string.Empty,
             UavId = mission.UavId,
             ScheduledStartAt = mission.PlannedStart,
+            ProjectId = mission.ProjectId,
+            ProjectCode = mission.Project?.ProjectCode,
+            ProjectName = mission.Project?.Name,
             RegionId = mission.RegionId,
             RegionName = mission.Region?.Name,
             ScheduleId = mission.ScheduleId,
-            ScheduleName = mission.Schedule?.Name,
+            ScheduleName = null, // Compatibility field; the legacy schedules table is retired.
             MissionType = mission.MissionType.ToString(),
             TriggerReason = mission.TriggerReason,
             PlannedStart = mission.PlannedStart,
@@ -81,6 +84,12 @@ public class GetMissionDetailsQueryHandler : IRequestHandler<GetMissionDetailsQu
                     Longitude = target.Tower?.Geom?.Coordinate.X,
                     RegionId = target.Tower?.RegionId
                 })
+                .ToList(),
+            Spans = mission.MissionSpans
+                .Where(s => !s.IsDeleted)
+                .OrderBy(s => s.SequenceOrder)
+                .ThenBy(s => s.SpanCodeSnapshot)
+                .Select(MissionSpanDto.From)
                 .ToList(),
             CreatedAt = mission.CreatedAt,
             UpdatedAt = mission.UpdatedAt

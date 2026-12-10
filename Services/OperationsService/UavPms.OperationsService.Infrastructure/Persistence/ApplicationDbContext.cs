@@ -24,23 +24,25 @@ public class ApplicationDbContext : DbContext
     public DbSet<TransmissionLine> TransmissionLines => Set<TransmissionLine>();
     public DbSet<Tower> Towers => Set<Tower>();
     public DbSet<Span> Spans => Set<Span>();
+    public DbSet<InspectionProject> InspectionProjects => Set<InspectionProject>();
+    public DbSet<InspectionProjectTower> InspectionProjectTowers => Set<InspectionProjectTower>();
     public DbSet<Uav> Uavs => Set<Uav>();
     public DbSet<Mission> Missions => Set<Mission>();
     public DbSet<MissionCommunicationLog> MissionCommunicationLogs => Set<MissionCommunicationLog>();
-    public DbSet<InspectionSchedule> InspectionSchedules => Set<InspectionSchedule>();
     public DbSet<MissionAssignment> MissionAssignments => Set<MissionAssignment>();
     public DbSet<MissionCheckIn> MissionCheckIns => Set<MissionCheckIn>();
     public DbSet<ResourceBooking> ResourceBookings => Set<ResourceBooking>();
     public DbSet<MissionPriorityDefect> MissionPriorityDefects => Set<MissionPriorityDefect>();
     public DbSet<MissionTarget> MissionTargets => Set<MissionTarget>();
+    public DbSet<MissionSpan> MissionSpans => Set<MissionSpan>();
     public DbSet<MissionFlightLog> MissionFlightLogs => Set<MissionFlightLog>();
     public DbSet<InspectionMedia> InspectionMedia => Set<InspectionMedia>();
     public DbSet<DefectCategory> DefectCategories => Set<DefectCategory>();
     public DbSet<DetectedAnomaly> DetectedAnomalies => Set<DetectedAnomaly>();
-    public DbSet<EmergencyAlert> EmergencyAlerts => Set<EmergencyAlert>();
-    public DbSet<AlertEscalation> AlertEscalations => Set<AlertEscalation>();
+    public DbSet<AnomalyMedia> AnomalyMedia => Set<AnomalyMedia>();
     public DbSet<IncidentReport> IncidentReports => Set<IncidentReport>();
     public DbSet<MaintenanceTicket> MaintenanceTickets => Set<MaintenanceTicket>();
+    public DbSet<MaintenanceTicketRework> MaintenanceTicketReworks => Set<MaintenanceTicketRework>();
     public DbSet<MaintenanceProof> MaintenanceProofs => Set<MaintenanceProof>();
     public DbSet<MaterialLog> MaterialLogs => Set<MaterialLog>();
     public DbSet<Notification> Notifications => Set<Notification>();
@@ -48,6 +50,7 @@ public class ApplicationDbContext : DbContext
     public DbSet<TrustedDevice> TrustedDevices => Set<TrustedDevice>();
     public DbSet<AIAnalysisRun> AIAnalysisRuns => Set<AIAnalysisRun>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
+    public DbSet<ProcessedInboxEvent> ProcessedInboxEvents => Set<ProcessedInboxEvent>();
     public DbSet<PreMissionAssessment> PreMissionAssessments => Set<PreMissionAssessment>();
     public DbSet<PreMissionAssessmentTower> PreMissionAssessmentTowers => Set<PreMissionAssessmentTower>();
     public DbSet<PreMissionAssessmentPersonnel> PreMissionAssessmentPersonnel => Set<PreMissionAssessmentPersonnel>();
@@ -113,7 +116,10 @@ public class ApplicationDbContext : DbContext
             switch (entry.State)
             {
                 case EntityState.Added:
-                    entry.Entity.CreatedAt = DateTime.UtcNow;
+                    if (entry.Entity.CreatedAt == default)
+                    {
+                        entry.Entity.CreatedAt = DateTime.UtcNow;
+                    }
                     break;
                 case EntityState.Modified:
                     entry.Entity.UpdatedAt = DateTime.UtcNow;

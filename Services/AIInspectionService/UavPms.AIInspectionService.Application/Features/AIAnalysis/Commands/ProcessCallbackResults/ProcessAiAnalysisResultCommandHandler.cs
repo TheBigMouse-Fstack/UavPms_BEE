@@ -2,11 +2,13 @@ using System.Text.Json;
 using MediatR;
 using Microsoft.Extensions.Logging;
 using NetTopologySuite.Geometries;
+using UavPms.Shared.Contracts.Constants;
 using UavPms.Shared.Contracts.Events;
 using UavPms.Shared.Contracts.Interfaces;
 using UavPms.Shared.Contracts.Media;
 using UavPms.AIInspectionService.Application.Common.Utilities;
 using UavPms.AIInspectionService.Application.Common.Exceptions;
+using UavPms.AIInspectionService.Application.Features.FieldReports;
 using UavPms.AIInspectionService.Application.Interfaces;
 using UavPms.AIInspectionService.Domain.Entities;
 using UavPms.AIInspectionService.Domain.Enums;
@@ -36,7 +38,6 @@ public class ProcessAiAnalysisResultCommandHandler
     private readonly IGenericRepository<OutboxMessage> _outboxRepository;
     private readonly ILogger<ProcessAiAnalysisResultCommandHandler> _logger;
     private readonly ISystemSettingService _systemSettingService;
-    private readonly IGenericRepository<EmergencyAlert>? _alertRepo;
     private readonly IMissionTowerLocator? _towerLocator;
     private readonly IFrameGpsReader? _frameGpsReader;
 
@@ -68,7 +69,6 @@ public class ProcessAiAnalysisResultCommandHandler
         _eventPublisher = eventPublisher;
         _outboxRepository = outboxRepository;
         _logger = logger;
-        _alertRepo = alertRepo;
         _towerLocator = towerLocator;
         _frameGpsReader = frameGpsReader;
     }
@@ -119,8 +119,18 @@ public class ProcessAiAnalysisResultCommandHandler
                 run.StartedAt ??= DateTime.UtcNow;
                 run.UpdatedAt = DateTime.UtcNow;
                 await _runRepo.UpdateAsync(run);
-                await _unitOfWork.SaveChangesAsync(cancellationToken);
             }
+
+            if (!string.Equals(media.AiProcessingStatus, InspectionMediaStates.AiProcessing, StringComparison.Ordinal))
+            {
+                media.AiProcessingStatus = InspectionMediaStates.AiProcessing;
+                media.ValidationStatus = InspectionMediaStates.SyncLegacyValidationStatus(
+                    media.AiProcessingStatus, media.ReviewStatus);
+                media.UpdatedAt = DateTime.UtcNow;
+                await _mediaRepo.UpdateAsync(media);
+            }
+
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
             return new AiAnalysisCallbackResponseDto
             {
                 RequestId = run.Id,
@@ -214,7 +224,9 @@ public class ProcessAiAnalysisResultCommandHandler
                         }
                     }
                     var towerId = ResolveTowerId(detection.TowerId, media.TowerId)
-                        ?? await NearestMissionTowerAsync(media.MissionId, location, cancellationToken);
+                        ?? (media.MissionId.HasValue
+                            ? await NearestMissionTowerAsync(media.MissionId.Value, location, cancellationToken)
+                            : null);
 
                     var anomaly = new DetectedAnomaly
                     {
@@ -263,8 +275,6 @@ public class ProcessAiAnalysisResultCommandHandler
 
                     // Cloud result replaces awaiting-review results from earlier runs of the same defect:
                     // same media and category, nearby frame and overlapping box (IoU >= 0.5), see DetectionMatcher.
-                    // Chỉ chuyển một cảnh báo legacy đang Open sang defect mới để không nhân bản cảnh báo cũ.
-                    var movedOpenAlert = false;
                     foreach (var prior in matchingPriors)
                     {
                         prior.SupersededById = anomaly.Id;
@@ -276,55 +286,41 @@ public class ProcessAiAnalysisResultCommandHandler
                         await _anomalyRepo.UpdateAsync(prior);
                         priorCandidates.Remove(prior);
 
-                        if (_alertRepo != null)
-                        {
-                            var priorAlerts = await _alertRepo.FindAsync(
-                                a => a.AnomalyId == prior.Id && !a.IsDeleted, track: true);
-                            if (priorAlerts != null)
-                            {
-                                foreach (var priorAlert in priorAlerts)
-                                {
-                                    if (!movedOpenAlert && priorAlert.Status == "Open")
-                                    {
-                                        priorAlert.AnomalyId = anomaly.Id;
-                                        priorAlert.UpdatedAt = DateTime.UtcNow;
-                                        await _alertRepo.UpdateAsync(priorAlert);
-                                        movedOpenAlert = true;
-                                    }
-                                }
-                            }
-                        }
                     }
 
-                    var evaluation = await _inspectionEvaluationClient.EvaluateAsync(
-                        new DetectionEvaluationRequest(
-                            category.CategoryCode,
-                            category.CategoryName,
-                            detection.Confidence,
-                            category.IsEmergencyClass,
-                            media.MissionId,
-                            media.Id,
-                            detection.Id),
-                        cancellationToken);
+                    DetectionEvaluationResult? evaluation = null;
+                    if (FieldReportRules.RequiresDetectionEvaluation(category.CategoryCode))
+                    {
+                        evaluation = await _inspectionEvaluationClient.EvaluateAsync(
+                            new DetectionEvaluationRequest(
+                                category.CategoryCode,
+                                category.CategoryName,
+                                detection.Confidence,
+                                category.IsEmergencyClass,
+                                media.MissionId,
+                                media.Id,
+                                detection.Id),
+                            cancellationToken);
+                    }
 
                     anomaly.AnalystNotes = string.IsNullOrWhiteSpace(evaluation?.Reason)
                         ? anomaly.AnalystNotes
                         : $"AI evaluation: severity={evaluation.Severity}, risk={evaluation.RiskLevel}, score={evaluation.PriorityScore}. {evaluation.Reason}";
 
-                    var isEmergency = category.IsEmergencyClass ||
-                                      evaluation?.RequiresImmediateAlert == true ||
-                                      string.Equals(evaluation?.Severity, "Critical", StringComparison.OrdinalIgnoreCase);
+                    // BE-REQ-210: mức khẩn của lỗi AI xác định duy nhất theo DefectCategory.IsEmergencyClass (không dùng Critical/RequiresImmediateAlert từ bộ chấm điểm).
+                    var isEmergency = AnomalySeverityRules.IsEmergency(category.IsEmergencyClass, anomaly.Severity);
+                    var resolvedSeverity = isEmergency
+                        ? AnomalySeverityRules.SeverityEmergency
+                        : AnomalySeverityRules.SeverityNormal;
 
-                    var resolvedSeverity = evaluation?.Severity ?? (isEmergency ? "Critical" : "Medium");
-
-                    // Spec §2 / FR-013: không sinh EmergencyAlert legacy mới; cảnh báo cũ (nếu có) đã được chuyển sang defect mới ở trên.
+                    // Spec §2 / FR-013: không sinh EmergencyAlert legacy mới.
 
                     await QueueEventAsync(new AiDetectionCompletedEvent
                     {
                         EventId = Guid.NewGuid(),
                         RequestId = run.Id,
-                        InspectionId = media.MissionId,
-                        MissionId = media.MissionId,
+                        InspectionId = media.MissionId ?? Guid.Empty,
+                        MissionId = media.MissionId ?? Guid.Empty,
                         MediaId = media.Id,
                         TowerId = anomaly.TowerId,
                         AnomalyId = anomaly.Id,
@@ -340,8 +336,10 @@ public class ProcessAiAnalysisResultCommandHandler
                     }, eventsToPublish);
                 }
 
-                // Update InspectionMedia: review status + video metadata (previously stored on each anomaly).
-                media.ValidationStatus = "PendingReview";
+                // Update InspectionMedia: tách AiProcessingStatus vs ReviewStatus và đồng bộ ValidationStatus qua 1 hàm (Q2).
+                media.AiProcessingStatus = InspectionMediaStates.AiCompleted;
+                media.ValidationStatus = InspectionMediaStates.SyncLegacyValidationStatus(
+                    media.AiProcessingStatus, media.ReviewStatus);
                 if (request.VideoMetadata != null)
                 {
                     media.DurationSeconds = request.VideoMetadata.Duration ?? media.DurationSeconds;
@@ -361,6 +359,12 @@ public class ProcessAiAnalysisResultCommandHandler
             }
             else // Failed
             {
+                media.AiProcessingStatus = InspectionMediaStates.AiFailed;
+                media.ValidationStatus = InspectionMediaStates.SyncLegacyValidationStatus(
+                    media.AiProcessingStatus, media.ReviewStatus);
+                media.UpdatedAt = DateTime.UtcNow;
+                await _mediaRepo.UpdateAsync(media);
+
                 run.Status = AIAnalysisStatus.Failed;
                 run.ErrorMessage = string.IsNullOrWhiteSpace(request.ErrorCode)
                     ? request.ErrorMessage
@@ -385,7 +389,7 @@ public class ProcessAiAnalysisResultCommandHandler
                     UserId = run.RequestedBy.Value,
                     RequestId = run.Id,
                     BatchId = run.BatchId,
-                    MissionId = media.MissionId,
+                    MissionId = media.MissionId ?? Guid.Empty,
                     MediaId = run.MediaId,
                     MediaType = media.MediaType,
                     Status = run.Status.ToString(),

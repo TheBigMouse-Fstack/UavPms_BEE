@@ -1,17 +1,16 @@
+using Microsoft.Extensions.Http.Resilience;
+using Polly;
 using UavPms.Shared.Contracts.Settings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Grpc.Net.Client;
 using UavPms.AIInspectionService.Application.Interfaces;
-using UavPms.AIInspectionService.Infrastructure.Grpc;
 using UavPms.AIInspectionService.Infrastructure.Persistence;
 using UavPms.AIInspectionService.Infrastructure.Messaging;
 using UavPms.AIInspectionService.Domain.Interfaces.Repositories;
 using UavPms.AIInspectionService.Infrastructure.Repositories;
 using UavPms.AIInspectionService.Domain.Interfaces.Services;
 using UavPms.AIInspectionService.Infrastructure.Services;
-using UavPms.Grpc.InspectionEvaluation;
 using UavPms.AIInspectionService.Application.Common.Options;
 using UavPms.Shared.Contracts.Interfaces;
 
@@ -26,22 +25,51 @@ public static class DependencyInjection
 
     public static IServiceCollection AddInfrastructureServices(this IServiceCollection services, IConfiguration configuration)
     {
-        // Đăng ký Strongly-Typed Options với Validation & ValidateOnStart
-        services.AddOptions<PythonAIOptions>()
-            .Bind(configuration.GetSection(PythonAIOptions.SectionName))
-            .ValidateDataAnnotations()
-            .ValidateOnStart();
-
-        services.AddOptions<RabbitMQOptions>()
-            .Bind(configuration.GetSection(RabbitMQOptions.SectionName))
-            .ValidateDataAnnotations()
-            .ValidateOnStart();
-
-        services.Configure<AIAnalysisResultMessagingOptions>(configuration.GetSection(AIAnalysisResultMessagingOptions.SectionName));
+        services.AddOptions<ModalOptions>().Configure(options =>
+        {
+            // Process environment only: never bind checked-in Modal credentials.
+            options.Url = Environment.GetEnvironmentVariable("Modal__Url");
+            options.Key = Environment.GetEnvironmentVariable("Modal__Key");
+            options.Secret = Environment.GetEnvironmentVariable("Modal__Secret");
+        });
+        services.AddHttpClient<IDefectDetector, ModalDefectDetector>(client =>
+        {
+            // Also bound response buffering after the inner pipeline returns headers.
+            client.Timeout = TimeSpan.FromSeconds(135);
+            client.MaxResponseContentBufferSize = 10 * 1024 * 1024;
+        })
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(10)
+            })
+            .RemoveAllLoggers()
+            .AddResilienceHandler("modal", pipeline =>
+            {
+                // Retry remains in the persisted job: one budget across every frame.
+                pipeline.AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+                {
+                    FailureRatio = 0.75,
+                    MinimumThroughput = 6,
+                    SamplingDuration = TimeSpan.FromMinutes(5),
+                    BreakDuration = TimeSpan.FromSeconds(30)
+                });
+                pipeline.AddTimeout(TimeSpan.FromSeconds(130));
+            });
+        services.AddScoped<IDirectAiMediaStore, DirectAiMediaStore>();
+        services.AddScoped<IDirectAiAnalysis, DirectAiAnalysis>();
 
         // Truyền Connection String vào cấu hình UseNpgsql
-        services.AddDbContext<ApplicationDbContext>(options =>
+        services.AddScoped<DirectAiWorkerSession>();
+        services.AddDbContext<ApplicationDbContext>((provider, options) =>
         {
+            var workerConnection = provider.GetRequiredService<DirectAiWorkerSession>().Connection;
+            if (workerConnection != null)
+            {
+                options.UseNpgsql(workerConnection, o => o.UseNetTopologySuite());
+                options.AddInterceptors(RejectWorkerReconnect.Instance);
+                return;
+            }
+
             options.UseNpgsql(
                 configuration.GetConnectionString("DefaultConnection"),
                 o => {
@@ -67,12 +95,11 @@ public static class DependencyInjection
             services.AddScoped<IEventPublisher, NoOpEventPublisher>();
         }
 
-        var inspectionEvaluationUrl = configuration["GrpcServices:InspectionEvaluationUrl"]
-            ?? "http://inspectionevaluationservice:8080";
-        services.AddSingleton(_ => GrpcChannel.ForAddress(inspectionEvaluationUrl));
-        services.AddSingleton(sp =>
-            new InspectionEvaluation.InspectionEvaluationClient(sp.GetRequiredService<GrpcChannel>()));
-        services.AddScoped<IInspectionEvaluationClient, GrpcInspectionEvaluationClient>();
+        services.AddOptions<EvaluationThresholdOptions>()
+            .Bind(configuration.GetSection(EvaluationThresholdOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+        services.AddScoped<IInspectionEvaluationClient, LocalInspectionEvaluationClient>();
         services.AddScoped<IMissionTowerLocator, MissionTowerLocator>();
         services.AddScoped<ISystemSettingService, SystemSettingService>();
 

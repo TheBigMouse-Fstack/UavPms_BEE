@@ -11,6 +11,7 @@ namespace UavPms.AIInspectionService.Domain.Entities;
 public class Mission : BaseEntity
 {
     public const string AdHocType = "AdHoc";
+    public const string DraftStatus = "Draft";
 
     /// <summary>
     /// Mã của nhiệm vụ tạm gom ảnh/video upload standalone. MissionType không phân biệt được (nhiệm vụ thật cũng là
@@ -22,6 +23,7 @@ public class Mission : BaseEntity
     public string Title { get; set; } = string.Empty;
     public Guid ManagerId { get; set; }
     public Guid? RegionId { get; set; }
+    public Guid? ProjectId { get; set; }
     public Guid? UavId { get; set; }
     public string Status { get; set; } = string.Empty;
     public string MissionType { get; set; } = AdHocType;
