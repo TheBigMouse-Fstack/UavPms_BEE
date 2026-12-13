@@ -45,22 +45,8 @@ public record ReviewDetectionRequest(
     string? ReviewNotes = null,
     string? OverrideSeverity = null,
     string? AnalystFeedbackJson = null,
-    Guid? TowerId = null);
-
-/// <summary>SRS Table 18: Status = Inspected | Skipped; SkipReason bắt buộc 5–500 ký tự khi Skipped.</summary>
-public record RecordTargetProgressRequest(string Status, string? SkipReason = null);
-
-public class MissionTargetProgressDto
-{
-    public string MissionId { get; set; } = string.Empty;
-    public string TowerId { get; set; } = string.Empty;
-    public int Sequence { get; set; }
-    public string Status { get; set; } = string.Empty;
-    public string? SkipReason { get; set; }
-    public int InspectedCount { get; set; }
-    public int SkippedCount { get; set; }
-    public int TotalTargets { get; set; }
-}
+    Guid? TowerId = null,
+    Guid? SpanId = null);
 
 public class ReviewDetectionResultDto
 {
@@ -69,7 +55,6 @@ public class ReviewDetectionResultDto
     public string Status { get; set; } = string.Empty;
     public string? ReviewNotes { get; set; }
     public string? MaintenanceTaskId { get; set; }
-    public string? EmergencyAlertId { get; set; }
     public double? NewAssetHealthScore { get; set; }
     public DateTime ReviewedAt { get; set; }
 }

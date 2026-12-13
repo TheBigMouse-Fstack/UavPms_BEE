@@ -24,10 +24,10 @@ public class ApplicationDbContext : DbContext
     public DbSet<TransmissionLine> TransmissionLines => Set<TransmissionLine>();
     public DbSet<Tower> Towers => Set<Tower>();
     public DbSet<Span> Spans => Set<Span>();
+    public DbSet<InspectionProject> InspectionProjects => Set<InspectionProject>();
     public DbSet<Uav> Uavs => Set<Uav>();
     public DbSet<Mission> Missions => Set<Mission>();
     public DbSet<MissionCommunicationLog> MissionCommunicationLogs => Set<MissionCommunicationLog>();
-    public DbSet<InspectionSchedule> InspectionSchedules => Set<InspectionSchedule>();
     public DbSet<MissionAssignment> MissionAssignments => Set<MissionAssignment>();
     public DbSet<MissionCheckIn> MissionCheckIns => Set<MissionCheckIn>();
     public DbSet<ResourceBooking> ResourceBookings => Set<ResourceBooking>();
@@ -37,17 +37,17 @@ public class ApplicationDbContext : DbContext
     public DbSet<InspectionMedia> InspectionMedia => Set<InspectionMedia>();
     public DbSet<DefectCategory> DefectCategories => Set<DefectCategory>();
     public DbSet<DetectedAnomaly> DetectedAnomalies => Set<DetectedAnomaly>();
-    public DbSet<EmergencyAlert> EmergencyAlerts => Set<EmergencyAlert>();
-    public DbSet<AlertEscalation> AlertEscalations => Set<AlertEscalation>();
+    public DbSet<AnomalyMedia> AnomalyMedia => Set<AnomalyMedia>();
     public DbSet<IncidentReport> IncidentReports => Set<IncidentReport>();
     public DbSet<MaintenanceTicket> MaintenanceTickets => Set<MaintenanceTicket>();
+    public DbSet<MaintenanceTicketRework> MaintenanceTicketReworks => Set<MaintenanceTicketRework>();
     public DbSet<MaintenanceProof> MaintenanceProofs => Set<MaintenanceProof>();
-    public DbSet<MaterialLog> MaterialLogs => Set<MaterialLog>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<TrustedDevice> TrustedDevices => Set<TrustedDevice>();
     public DbSet<AIAnalysisRun> AIAnalysisRuns => Set<AIAnalysisRun>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
+    public DbSet<ProcessedInboxEvent> ProcessedInboxEvents => Set<ProcessedInboxEvent>();
     public DbSet<PreMissionAssessment> PreMissionAssessments => Set<PreMissionAssessment>();
     public DbSet<PreMissionAssessmentTower> PreMissionAssessmentTowers => Set<PreMissionAssessmentTower>();
     public DbSet<PreMissionAssessmentPersonnel> PreMissionAssessmentPersonnel => Set<PreMissionAssessmentPersonnel>();
@@ -55,7 +55,6 @@ public class ApplicationDbContext : DbContext
     public DbSet<DroneTechnicalInspection> DroneTechnicalInspections => Set<DroneTechnicalInspection>();
     public DbSet<DroneTechnicalMetric> DroneTechnicalMetrics => Set<DroneTechnicalMetric>();
     public DbSet<DroneFlightController> DroneFlightControllers => Set<DroneFlightController>();
-    public DbSet<DroneTelemetry> DroneTelemetry => Set<DroneTelemetry>();
     public DbSet<Report> Reports => Set<Report>();
     public DbSet<ReportMission> ReportMissions => Set<ReportMission>();
     public DbSet<SystemSetting> SystemSettings => Set<SystemSetting>();
@@ -73,6 +72,7 @@ public class ApplicationDbContext : DbContext
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(ApplicationDbContext).Assembly);
         Configurations.ErdColumnLengths.Apply(modelBuilder);
         Configurations.StorageKeyColumns.Apply(modelBuilder);
+        Configurations.EnumCheckConstraints.Apply(modelBuilder);
 
         // Apply Global Soft Delete Query Filter for BaseEntity descendants
         foreach (var entityType in modelBuilder.Model.GetEntityTypes())
@@ -113,7 +113,10 @@ public class ApplicationDbContext : DbContext
             switch (entry.State)
             {
                 case EntityState.Added:
-                    entry.Entity.CreatedAt = DateTime.UtcNow;
+                    if (entry.Entity.CreatedAt == default)
+                    {
+                        entry.Entity.CreatedAt = DateTime.UtcNow;
+                    }
                     break;
                 case EntityState.Modified:
                     entry.Entity.UpdatedAt = DateTime.UtcNow;
@@ -137,7 +140,7 @@ public class ApplicationDbContext : DbContext
         var auditEntries = new List<AuditEntry>();
         foreach (var entry in ChangeTracker.Entries())
         {
-            if (entry.Entity is AuditLog || entry.Entity is DroneTelemetry || entry.State == EntityState.Detached || entry.State == EntityState.Unchanged)
+            if (entry.Entity is AuditLog || entry.State == EntityState.Detached || entry.State == EntityState.Unchanged)
                 continue;
             // Chỉ lưu log các lớp kế thừa từ BaseEntity (có primary key Guid Id)
             if (entry.Entity is not BaseEntity baseEntity)

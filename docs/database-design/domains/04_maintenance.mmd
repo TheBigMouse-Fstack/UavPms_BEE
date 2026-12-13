@@ -1,0 +1,51 @@
+---
+title: Maintenance
+---
+erDiagram
+    MaintenanceTickets {
+        uuid Id PK
+        timestamptz ActualCompletedAt "nullable"
+        uuid AnomalyId FK
+        timestamptz AssignedAt "nullable"
+        text CorrectiveAction
+        text Description
+        timestamptz DueDate "nullable"
+        timestamptz DueReminderNotifiedAt "nullable"
+        text ExecutionMethod
+        uuid ManagerId FK "-> Users"
+        uuid MissionId FK "-> Missions, nullable"
+        timestamptz OverdueNotifiedAt "nullable"
+        text Priority
+        uuid ProjectId FK "-> InspectionProjects, nullable"
+        timestamptz ResolvedAt "nullable"
+        text RootCause
+        timestamptz StartedAt "nullable"
+        text Status
+        uuid TechnicianId FK "-> Users, nullable"
+        text TicketCode
+        text VerificationNotes
+    }
+    MaintenanceProofs {
+        uuid Id PK
+        text FileUrl
+        text ProofType
+        text TechnicianNotes
+        uuid TicketId FK
+        timestamptz UploadedAt
+        uuid UploadedBy FK "-> Users"
+    }
+    MaintenanceTicketReworks {
+        uuid Id PK
+        text Reason
+        timestamptz RequestedAt
+        uuid RequestedById FK "-> Users"
+        timestamptz ResubmittedAt "nullable"
+        int ReworkNumber
+        uuid TicketId FK
+    }
+    DetectedAnomalies {
+        uuid Id PK
+    }
+    MaintenanceTickets ||--o{ MaintenanceProofs : "TicketId"
+    MaintenanceTickets ||--o{ MaintenanceTicketReworks : "TicketId"
+    DetectedAnomalies ||--o{ MaintenanceTickets : "AnomalyId"

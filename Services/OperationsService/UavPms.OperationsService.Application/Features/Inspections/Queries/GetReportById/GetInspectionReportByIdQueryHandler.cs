@@ -8,6 +8,7 @@ using UavPms.OperationsService.Application.Features.Inspections.DTOs;
 using UavPms.OperationsService.Domain.Interfaces.Repositories;
 using UavPms.OperationsService.Domain.Interfaces.Services;
 using UavPms.Shared.Contracts.Constants;
+using UavPms.Shared.Contracts.Settings;
 
 namespace UavPms.OperationsService.Application.Features.Inspections.Queries.GetReportById;
 
@@ -17,15 +18,18 @@ public class GetInspectionReportByIdQueryHandler
     private readonly IInspectionMediaRepository _inspectionMediaRepository;
     private readonly IMissionRepository? _missionRepository;
     private readonly ICurrentUserServices? _currentUser;
+    private readonly IMediaUrlSigner _urlSigner;
 
     public GetInspectionReportByIdQueryHandler(
         IInspectionMediaRepository inspectionMediaRepository,
         IMissionRepository? missionRepository = null,
-        ICurrentUserServices? currentUser = null)
+        ICurrentUserServices? currentUser = null,
+        IMediaUrlSigner? urlSigner = null)
     {
         _inspectionMediaRepository = inspectionMediaRepository;
         _missionRepository = missionRepository;
         _currentUser = currentUser;
+        _urlSigner = urlSigner ?? NoOpMediaUrlSigner.Instance;
     }
 
     public async Task<InspectionReportDto> Handle(
@@ -45,39 +49,16 @@ public class GetInspectionReportByIdQueryHandler
 
         if (_currentUser is { IsAuthenticated: true } && _missionRepository != null)
         {
-            var canAccess = await _missionRepository.CurrentUserCanViewAsync(media.MissionId, cancellationToken);
+            var canAccess = await _missionRepository.CurrentUserCanViewAsync(media.MissionId ?? Guid.Empty, cancellationToken);
 
             if (!canAccess)
             {
-                throw new ForbiddenException("MISSION_ACCESS_DENIED");
+                throw new NotFoundException("InspectionMedia", request.Id);
             }
         }
 
-        return new InspectionReportDto
-        {
-            Id = media.Id,
-            MissionId = media.MissionId,
-            TowerId = media.TowerId,
-            MediaType = media.MediaType,
-            FileUrl = media.FileUrl,
-            AiSource = media.AnalysisRuns.OrderByDescending(r => r.CreatedAt).Select(r => r.ModelName).FirstOrDefault() ?? string.Empty,
-            ValidationStatus = media.ValidationStatus,
-            CapturedAt = media.CapturedAt,
-            CreatedAt = media.CreatedAt,
-            DetectedAnomalies = media.DetectedAnomalies.Select(a => new DetectedAnomalyDto
-            {
-                Id = a.Id,
-                MediaId = a.MediaId,
-                TowerId = a.TowerId,
-                CategoryName = a.Category?.CategoryName ?? string.Empty,
-                DefectType = a.Category?.CategoryCode ?? string.Empty,
-                ConfidenceScore = a.ConfidenceScore,
-                ValidationStatus = a.ValidationStatus,
-                AiSource = a.AnalysisRun?.ModelName ?? DetectedAnomaly.ManualSource,
-                BoundingBox = a.BoundingBox,
-                ValidatedAt = a.ValidatedAt,
-                CreatedAt = a.CreatedAt
-            }).ToList()
-        };
+        var dto = InspectionReportDto.FromEntity(media);
+        dto.FileUrl = _urlSigner.Sign(dto.FileUrl) ?? dto.FileUrl;
+        return dto;
     }
 }

@@ -16,6 +16,8 @@ using UavPms.OperationsService.Application.Common.Utilities;
 using UavPms.OperationsService.Domain.Enums;
 using System.Text.Json;
 using UavPms.Shared.Contracts.Constants;
+using UavPms.Shared.Contracts.Settings;
+using InspectionMediaStates = UavPms.Shared.Contracts.Media.InspectionMediaStates;
 using VideoGpsTrack = UavPms.Shared.Contracts.Media.VideoGpsTrack;
 
 using UavPms.OperationsService.Application.Features.Assessments.Policies;
@@ -36,7 +38,9 @@ public class UploadInspectionImageCommandHandler
     private readonly IGenericRepository<UserGeographicScope> _scopeRepository;
     private readonly ICurrentUserServices _currentUser;
     private readonly IMissionRealtimeNotifier? _notifier;
+    private readonly IOriginalMediaWriteGate? _originalMediaWriteGate;
     private readonly ILogger<UploadInspectionImageCommandHandler> _logger;
+    private readonly IMediaUrlSigner _urlSigner;
 
     public UploadInspectionImageCommandHandler(
         IGenericRepository<Mission> missionRepository,
@@ -50,7 +54,9 @@ public class UploadInspectionImageCommandHandler
         ILogger<UploadInspectionImageCommandHandler> logger,
         IGenericRepository<MissionAssignment> assignmentRepository,
         IGenericRepository<UserGeographicScope> scopeRepository,
-        IMissionRealtimeNotifier? notifier = null)
+        IMissionRealtimeNotifier? notifier = null,
+        IOriginalMediaWriteGate? originalMediaWriteGate = null,
+        IMediaUrlSigner? urlSigner = null)
     {
         _missionRepository = missionRepository;
         _towerRepository = towerRepository;
@@ -63,7 +69,9 @@ public class UploadInspectionImageCommandHandler
         _scopeRepository = scopeRepository;
         _currentUser = currentUser;
         _notifier = notifier;
+        _originalMediaWriteGate = originalMediaWriteGate;
         _logger = logger;
+        _urlSigner = urlSigner ?? NoOpMediaUrlSigner.Instance;
     }
 
     /// <summary>
@@ -134,10 +142,17 @@ public class UploadInspectionImageCommandHandler
             throw new BusinessRuleException("MISSION_CANCELLED", "Cannot upload inspection media for cancelled mission.");
         }
 
-        // 2. Quyền upload: xem CanUploadAsync (spec §4).
+        // 2. Quyền upload: xem CanUploadAsync (spec §4). Kiểm quyền trước khi trả trạng thái Completed (BE-REQ-218 FR-001).
         if (!await CanUploadAsync(mission, cancellationToken))
         {
             throw new ForbiddenException("You are not assigned to this mission.");
+        }
+
+        if (mission.Status == MissionStatus.Completed)
+        {
+            throw new BusinessRuleException(
+                ConflictErrorCodes.MissionOriginalMediaClosed,
+                "Cannot upload original media after the mission has completed.");
         }
         var currentUserId = _currentUser.UserId;
 
@@ -150,7 +165,7 @@ public class UploadInspectionImageCommandHandler
             if (duplicate != null)
             {
                 _logger.LogInformation("Duplicate inspection media upload: Checksum={Checksum}, MediaId={MediaId}", checksum, duplicate.Id);
-                return UploadInspectionImageResult.From(duplicate, isDuplicate: true);
+                return SignResult(UploadInspectionImageResult.From(duplicate, isDuplicate: true));
             }
         }
 
@@ -204,7 +219,10 @@ public class UploadInspectionImageCommandHandler
                 : null,
             MediaType = mediaType,
             FileUrl = fileUrl,
-            ValidationStatus = "Pending",
+            AiProcessingStatus = InspectionMediaStates.AiQueued,
+            ReviewStatus = InspectionMediaStates.ReviewPending,
+            ValidationStatus = InspectionMediaStates.SyncLegacyValidationStatus(
+                InspectionMediaStates.AiQueued, InspectionMediaStates.ReviewPending),
             CapturedAt = effectiveCapturedAt,
             CreatedBy = currentUserId,
             Checksum = checksum,
@@ -220,7 +238,7 @@ public class UploadInspectionImageCommandHandler
         {
             EventId = Guid.NewGuid(),
             MediaId = media.Id,
-            MissionId = media.MissionId,
+            MissionId = media.MissionId ?? Guid.Empty,
             TowerId = towerId,
             FileUrl = media.FileUrl,
             MediaType = media.MediaType,
@@ -230,26 +248,41 @@ public class UploadInspectionImageCommandHandler
             Longitude = effectiveLng
         };
 
-        await _mediaRepository.AddAsync(media);
-        // Sự kiện đi qua outbox trong cùng transaction với media để không mất / không phát khi lưu lỗi.
-        await _outboxRepository.AddAsync(new OutboxMessage
+        var outboxMessage = new OutboxMessage
         {
             Id = integrationEvent.EventId,
             MessageType = nameof(InspectionMediaUploadedEvent),
             Payload = JsonSerializer.Serialize(integrationEvent),
             OccurredAt = integrationEvent.OccurredAt
-        });
+        };
+
         try
         {
-            await _unitOfWork.SaveChangesAsync(cancellationToken);
+            if (_originalMediaWriteGate != null)
+            {
+                await _originalMediaWriteGate.ExecuteAsync(
+                    request.MissionId,
+                    ct => PersistMediaAsync(media, outboxMessage, ct),
+                    cancellationToken);
+            }
+            else
+            {
+                await PersistMediaAsync(media, outboxMessage, cancellationToken);
+            }
+        }
+        catch (BusinessRuleException)
+        {
+            await TryDeleteOrphanAsync(fileUrl, cancellationToken);
+            throw;
         }
         catch (Exception ex)
         {
-            // A concurrent upload of the same file won the unique checksum index: return its media.
+            // A concurrent upload of the same file won the unique checksum index: clean up orphan and return existing media.
             var concurrent = checksum != null ? await FindByChecksumAsync(checksum, request.MissionId) : null;
+            await TryDeleteOrphanAsync(fileUrl, cancellationToken);
             if (concurrent != null)
             {
-                return UploadInspectionImageResult.From(concurrent, isDuplicate: true);
+                return SignResult(UploadInspectionImageResult.From(concurrent, isDuplicate: true));
             }
             throw new InfrastructureOperationException("DATABASE_FAILURE", "Failed to persist inspection media.", ex);
         }
@@ -274,10 +307,37 @@ public class UploadInspectionImageCommandHandler
         }
 
         _logger.LogInformation(
-            "Inspection image uploaded: MediaId={MediaId}, MissionId={MissionId}, Url={FileUrl}",
-            media.Id, media.MissionId, media.FileUrl);
+            "Inspection image uploaded: MediaId={MediaId}, MissionId={MissionId}",
+            media.Id, media.MissionId);
 
-        return UploadInspectionImageResult.From(media);
+        return SignResult(UploadInspectionImageResult.From(media));
+    }
+
+    private UploadInspectionImageResult SignResult(UploadInspectionImageResult result)
+    {
+        result.FileUrl = _urlSigner.Sign(result.FileUrl) ?? result.FileUrl;
+        return result;
+    }
+
+    private async Task PersistMediaAsync(InspectionMedia media, OutboxMessage outboxMessage, CancellationToken cancellationToken)
+    {
+        await _mediaRepository.AddAsync(media);
+        // Sự kiện đi qua outbox trong cùng transaction với media để không mất / không phát khi lưu lỗi.
+        await _outboxRepository.AddAsync(outboxMessage);
+        await _unitOfWork.SaveChangesAsync(cancellationToken);
+    }
+
+    private async Task TryDeleteOrphanAsync(string fileUrl, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _fileStorageService.DeleteImageAsync(fileUrl, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            // Không ghi file URL vào log để giữ bảo mật media (HC-01 / C-03).
+            _logger.LogWarning(ex, "ORPHAN_MEDIA_CLEANUP_FAILED");
+        }
     }
 
     /// <summary>

@@ -12,13 +12,14 @@ using Swashbuckle.AspNetCore.SwaggerGen;
 using UavPms.OperationsService.Application;
 using UavPms.OperationsService.Infrastructure;
 using UavPms.OperationsService.Infrastructure.Persistence;
-using UavPms.OperationsService.API.Hubs;
 using UavPms.OperationsService.API.Middlewares;
 using UavPms.OperationsService.API.Swagger;
 using UavPms.OperationsService.Application.Common.Options;
-using UavPms.OperationsService.Application.Features.Telemetry.DTOs;
 
 var builder = WebApplication.CreateBuilder(args);
+// #201: nhận đủ request upload mà Gateway cho qua; dung lượng từng tệp do Media:MaxUploadSizeMb quyết định.
+builder.WebHost.ConfigureKestrel(options =>
+    options.Limits.MaxRequestBodySize = UavPms.Shared.Contracts.Constants.MediaUploadLimits.MaxRequestBodyBytes);
 
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
@@ -47,11 +48,6 @@ builder.Services.AddControllers(options =>
 });
 
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSignalR();
-builder.Services.AddSingleton<ITelemetryRealtimeNotifier, TelemetryRealtimeNotifier>();
-// FR-009: kiểm tra lại quyền telemetry của kết nối SignalR đang mở để thu hồi vùng/assignment có hiệu lực.
-builder.Services.AddSingleton<TelemetrySubscriptionRegistry>();
-builder.Services.AddHostedService<TelemetryAccessRevalidator>();
 builder.Services.AddApiVersioning(options =>
     {
         options.DefaultApiVersion = new ApiVersion(1, 0);
@@ -87,25 +83,10 @@ builder.Services.AddAuthentication(options =>
             ClockSkew = TimeSpan.Zero
         };
 
-        options.Events = new JwtBearerEvents
-        {
-            OnMessageReceived = context =>
-            {
-                var accessToken = context.Request.Query["access_token"];
-                var path = context.HttpContext.Request.Path;
-                if (!string.IsNullOrEmpty(accessToken) &&
-                    path.StartsWithSegments("/hubs/telemetry"))
-                {
-                    context.Token = accessToken;
-                }
-
-                return Task.CompletedTask;
-            }
-        };
     });
 
 builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, ConfigureSwaggerOptions>();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options => options.OperationFilter<UavPms.OperationsService.API.Controllers.MissionUpdateContractFilter>());
 
 builder.Services.AddApplication();
 builder.Services.AddInfrastructure(builder.Configuration);
@@ -184,6 +165,25 @@ app.UseStaticFiles(new StaticFileOptions
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/health", () => Results.Ok(new { service = "operations", status = "healthy" }));
+app.MapGet("/_internal/health", async (IServiceProvider services, CancellationToken ct) =>
+{
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    deadline.CancelAfter(TimeSpan.FromSeconds(3));
+    try
+    {
+        var database = services.GetRequiredService<ApplicationDbContext>();
+        if (!await database.Database.CanConnectAsync(deadline.Token))
+            return Results.StatusCode(503);
+        var rabbit = services.GetService<UavPms.OperationsService.Infrastructure.Messaging.RabbitMqConnection>();
+        if (rabbit != null && !(await rabbit.CreateConnectionAsync(deadline.Token)).IsOpen)
+            return Results.StatusCode(503);
+
+        return Results.Ok();
+    }
+    catch (Exception)
+    {
+        return Results.StatusCode(503);
+    }
+}).ExcludeFromDescription();
 app.MapControllers();
-app.MapHub<TelemetryHub>("/hubs/telemetry");
 app.Run();

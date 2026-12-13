@@ -30,6 +30,12 @@ public class InspectionController : ControllerBase
     // Upload ảnh/video trong nhiệm vụ: Inspector, Analyst; Manager không upload (spec §4).
     [Authorize(Roles = UserRoles.AdminInspectorAnalyst)]
     [Consumes("multipart/form-data")]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status409Conflict)]
     public async Task<IActionResult> UploadImage(
         [FromForm] Guid missionId,
         [FromForm] DateTime capturedAt,
@@ -60,7 +66,12 @@ public class InspectionController : ControllerBase
     /// Lấy báo cáo kiểm tra theo ID
     /// </summary>
     [HttpGet("report/{id:guid}")]
-    [Authorize(Roles = UserRoles.AdminManagerInspectorAnalyst)]
+    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetReportById(Guid id, CancellationToken cancellationToken = default)
     {
         try
@@ -70,7 +81,7 @@ public class InspectionController : ControllerBase
         }
         catch (NotFoundException exception)
         {
-            return NotFound(new ApiResponse(false, exception.Message));
+            return NotFound(new ApiResponse(false, exception.Message, ErrorCode: "NOT_FOUND"));
         }
     }
 
@@ -78,7 +89,12 @@ public class InspectionController : ControllerBase
     /// Lấy lịch sử kiểm tra theo mã nhiệm vụ
     /// </summary>
     [HttpGet("mission/{missionId:guid}")]
-    [Authorize(Roles = UserRoles.AdminManagerInspectorAnalyst)]
+    [Authorize(Roles = UserRoles.AllAuthenticatedRoles)]
+    [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetByMission(Guid missionId, CancellationToken cancellationToken = default)
     {
         var result = await _mediator.Send(new GetInspectionsByMissionQuery(missionId), cancellationToken);

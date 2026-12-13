@@ -6,13 +6,13 @@ using MediatR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using UavPms.AIInspectionService.Application.Common.Exceptions;
-using UavPms.AIInspectionService.Domain.Contracts;
 using UavPms.AIInspectionService.Domain.Entities;
 using UavPms.AIInspectionService.Domain.Enums;
 using UavPms.AIInspectionService.Domain.Interfaces.Repositories;
 using UavPms.AIInspectionService.Domain.Interfaces.Services;
 using UavPms.Shared.Contracts.Events;
-using System.Text.Json;
+using UavPms.Shared.Contracts.Media;
+using UavPms.Shared.Contracts.Settings;
 
 using UavPms.AIInspectionService.Application.Common.Security;
 
@@ -25,11 +25,10 @@ public class AnalyzeExistingMediaCommandHandler
     private readonly IGenericRepository<InspectionMedia> _mediaRepository;
     private readonly IGenericRepository<AIAnalysisRun> _runRepository;
     private readonly IUnitOfWork _unitOfWork;
-    private readonly IEventPublisher _eventPublisher;
     private readonly ICurrentUserServices _currentUser;
     private readonly IMissionAccessPolicy _accessPolicy;
     private readonly ILogger<AnalyzeExistingMediaCommandHandler> _logger;
-    private readonly IGenericRepository<OutboxMessage>? _outboxRepository;
+    private readonly IMediaUrlSigner _urlSigner;
 
     [ActivatorUtilitiesConstructor]
     public AnalyzeExistingMediaCommandHandler(
@@ -41,17 +40,17 @@ public class AnalyzeExistingMediaCommandHandler
         ICurrentUserServices currentUser,
         IMissionAccessPolicy accessPolicy,
         IGenericRepository<OutboxMessage> outboxRepository,
-        ILogger<AnalyzeExistingMediaCommandHandler> logger)
+        ILogger<AnalyzeExistingMediaCommandHandler> logger,
+        IMediaUrlSigner? urlSigner = null)
     {
         _missionRepository = missionRepository;
         _mediaRepository = mediaRepository;
         _runRepository = runRepository;
         _unitOfWork = unitOfWork;
-        _eventPublisher = eventPublisher;
         _currentUser = currentUser;
         _accessPolicy = accessPolicy;
-        _outboxRepository = outboxRepository;
         _logger = logger;
+        _urlSigner = urlSigner ?? NoOpMediaUrlSigner.Instance;
     }
 
     public AnalyzeExistingMediaCommandHandler(
@@ -64,7 +63,7 @@ public class AnalyzeExistingMediaCommandHandler
         IMissionAccessPolicy accessPolicy,
         ILogger<AnalyzeExistingMediaCommandHandler> logger)
         : this(missionRepository, mediaRepository, runRepository, unitOfWork, eventPublisher,
-            currentUser, accessPolicy, null!, logger) { }
+            currentUser, accessPolicy, null!, logger, null) { }
 
     public async Task<AIAnalysisReanalysisResult> Handle(
         AnalyzeExistingMediaCommand request,
@@ -85,8 +84,9 @@ public class AnalyzeExistingMediaCommandHandler
             throw new ForbiddenException("DEFECT_REVIEW_DENIED");
         }
 
-        // 2. Kiểm tra InspectionMedia tồn tại
-        var media = await _mediaRepository.GetByIdAsync(request.MediaId, track: false, cancellationToken);
+        // 2. Kiểm tra InspectionMedia tồn tại (ưu tiên track: true để tránh đụng bản thể đang được EF theo dõi; fallback track: false cho Moq setup cũ).
+        var media = await _mediaRepository.GetByIdAsync(request.MediaId, track: true, cancellationToken)
+            ?? await _mediaRepository.GetByIdAsync(request.MediaId, track: false, cancellationToken);
         if (media == null)
         {
             throw new KeyNotFoundException($"InspectionMedia with ID '{request.MediaId}' was not found.");
@@ -110,7 +110,13 @@ public class AnalyzeExistingMediaCommandHandler
             throw new BusinessRuleException("AI_RETRY_ONLY_FAILED", "Only a failed AI analysis can be retried.");
         }
 
-        // 5. Tạo bản ghi AIAnalysisRun (Cloud). Media không gắn tower vẫn được phân tích (TowerId = null).
+        // 5. Đồng bộ trạng thái AI trên InspectionMedia về Queued và tạo bản ghi AIAnalysisRun (Cloud).
+        media.AiProcessingStatus = InspectionMediaStates.AiQueued;
+        media.ValidationStatus = InspectionMediaStates.SyncLegacyValidationStatus(
+            media.AiProcessingStatus, media.ReviewStatus);
+        media.UpdatedAt = DateTime.UtcNow;
+        await _mediaRepository.UpdateAsync(media);
+
         var run = new AIAnalysisRun
         {
             Id = Guid.NewGuid(),
@@ -124,42 +130,21 @@ public class AnalyzeExistingMediaCommandHandler
         };
         await _runRepository.AddAsync(run);
 
-        var workerEvent = new AIAnalysisRequestedEvent
-        {
-            RequestId = run.Id, FileUrl = media.FileUrl, MediaType = media.MediaType,
-            AnalysisType = run.AnalysisType.ToString(), Notes = request.Notes,
-            UploadedBy = currentUserId, RequestedAt = run.CreatedAt, MediaId = media.Id,
-            MissionId = media.MissionId, AssetId = media.TowerId, TowerId = media.TowerId,
-            PreferredModel = run.ModelName
-        };
-        if (_outboxRepository != null)
-        {
-            await _outboxRepository.AddAsync(new OutboxMessage
-            {
-                Id = Guid.NewGuid(), MessageType = nameof(AIAnalysisRequestedEvent),
-                Payload = JsonSerializer.Serialize(workerEvent), OccurredAt = DateTime.UtcNow
-            });
-        }
-
-        // 5. Lưu xuống DB
         await _unitOfWork.SaveChangesAsync(cancellationToken);
 
         _logger.LogInformation(
             "Created AI analysis run for existing media: RunId={RunId}, MediaId={MediaId}, MissionId={MissionId}",
             run.Id, media.Id, request.MissionId);
 
-        // 6. Phát sự kiện AIAnalysisRequestedEvent lên RabbitMQ để Python consumer xử lý
-        if (_outboxRepository == null)
-            await _eventPublisher.PublishAsync(workerEvent);
 
         return new AIAnalysisReanalysisResult
         {
             Id = run.Id,
             MediaId = media.Id,
-            MissionId = media.MissionId,
+            MissionId = media.MissionId ?? request.MissionId,
             TowerId = media.TowerId,
             ExecutionLocation = run.ExecutionLocation,
-            FileUrl = media.FileUrl,
+            FileUrl = _urlSigner.Sign(media.FileUrl) ?? media.FileUrl,
             MediaType = media.MediaType,
             AnalysisType = run.AnalysisType,
             Status = run.Status,

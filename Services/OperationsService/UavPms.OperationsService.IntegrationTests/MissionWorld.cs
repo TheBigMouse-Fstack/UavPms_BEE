@@ -140,6 +140,20 @@ internal sealed class MissionWorld
         return await CreateMissionAsync(Request(assessmentId, people, new[] { droneId }));
     }
 
+    // Hồi quy của nhiệm vụ đã điều phối phải đi qua cả hai bước sản phẩm thật.
+    public async Task<Mission> CreateAndDispatchMissionAsync(CreateMissionFromAssessmentRequest request)
+    {
+        var draft = await CreateMissionAsync(request);
+        return await WithAssessments(ManagerId, UserRoles.Manager, s => s.DispatchDraftMissionAsync(draft.Id, null, default));
+    }
+
+    public async Task<Mission> CreateAndDispatchMissionAsync(
+        DateTime start, DateTime end, Guid inspectorId, Guid droneId, params MissionPersonnelAssignmentRequest[] extra)
+    {
+        var draft = await CreateMissionAsync(start, end, inspectorId, droneId, extra);
+        return await WithAssessments(ManagerId, UserRoles.Manager, s => s.DispatchDraftMissionAsync(draft.Id, null, default));
+    }
+
     /// <summary>
     /// BR-039: nhiệm vụ cần người bắt buộc cho đủ Inspector, Analyst, Technician. Vai trò nào còn thiếu thì thêm một
     /// người hợp lệ (đúng role tài khoản, có vùng) để test tập trung vào luồng đang kiểm.
@@ -190,6 +204,24 @@ internal sealed class MissionWorld
         await change(db);
         await db.SaveChangesAsync();
     }
+
+    public Task AddCompletedMediaAsync(Guid missionId) => Write(db =>
+    {
+        db.InspectionMedia.Add(new InspectionMedia
+        {
+            Id = Guid.NewGuid(),
+            MissionId = missionId,
+            TowerId = TowerIds.FirstOrDefault(),
+            MediaType = "Image",
+            Source = InspectionMedia.SourceUavFlight,
+            FileUrl = $"uav-media/complete-{Guid.NewGuid():N}.jpg",
+            AiProcessingStatus = "Completed",
+            ReviewStatus = "Pending",
+            ValidationStatus = "Completed",
+            CapturedAt = DateTime.UtcNow
+        });
+        return Task.CompletedTask;
+    });
 
     public Task<Mission> LoadMissionAsync(Guid missionId) => Read(db => db.Missions
         .Include(m => m.Assignments).Include(m => m.CheckIns)

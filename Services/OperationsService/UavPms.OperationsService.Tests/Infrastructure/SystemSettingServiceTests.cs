@@ -24,6 +24,15 @@ public class SystemSettingServiceTests
         return new ApplicationDbContext(options, userMock.Object);
     }
 
+    // #200: PUT chỉ sửa khóa đã có trong DB, nên test cập nhật phải seed khóa trước.
+    private static async Task<ApplicationDbContext> CreateContextWithSettingAsync(string key, string value)
+    {
+        var db = CreateContext();
+        db.SystemSettings.Add(new SystemSetting { Id = Guid.NewGuid(), Key = key, Value = value, Category = "TEST" });
+        await db.SaveChangesAsync();
+        return db;
+    }
+
     [Fact]
     public async Task GetValues_WhenKeyDoesNotExist_ShouldReturnDefaultValue()
     {
@@ -157,7 +166,7 @@ public class SystemSettingServiceTests
         // Arrange
         await using var db = CreateContext();
         db.SystemSettings.AddRange(
-            new SystemSetting { Key = SettingKeys.AiEmergencyConfidenceThreshold, Value = "0.85", Category = "AI" },
+            new SystemSetting { Key = SettingKeys.AiEmergencyWeight, Value = "40", Category = "AI" },
             new SystemSetting { Key = SettingKeys.AiHighScoreThreshold, Value = "80", Category = "AI" }
         );
         await db.SaveChangesAsync();
@@ -169,7 +178,7 @@ public class SystemSettingServiceTests
         var dto = await service.GetAiEvaluationSettingsAsync();
 
         // Assert
-        dto.EmergencyConfidenceThreshold.Should().Be(0.85);
+        dto.EmergencyWeight.Should().Be(40);
         dto.HighScoreThreshold.Should().Be(80);
         dto.CriticalScoreThreshold.Should().Be(90); // Default fallback
     }
@@ -197,5 +206,33 @@ public class SystemSettingServiceTests
         otpSettings.Should().HaveCount(2);
         otpSettings.All(s => s.Category == "OTP").Should().BeTrue();
         allSettings.Should().HaveCount(3);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("51")]
+    [InlineData("abc")]
+    public async Task UpdateAsync_MaxUploadSizeAboveGatewayCap_IsRejected(string value)
+    {
+        // #201: Media:MaxUploadSizeMb chỉ chỉnh trong 1..50 MB (trần Gateway Ocelot).
+        await using var db = await CreateContextWithSettingAsync(SettingKeys.MediaMaxUploadSizeMb, "20");
+        var service = new SystemSettingService(db, new Mock<ILogger<SystemSettingService>>().Object);
+
+        var act = () => service.UpdateAsync(SettingKeys.MediaMaxUploadSizeMb, value);
+
+        await act.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("50")]
+    public async Task UpdateAsync_MaxUploadSizeWithinGatewayCap_IsSaved(string value)
+    {
+        await using var db = await CreateContextWithSettingAsync(SettingKeys.MediaMaxUploadSizeMb, "20");
+        var service = new SystemSettingService(db, new Mock<ILogger<SystemSettingService>>().Object);
+
+        var result = await service.UpdateAsync(SettingKeys.MediaMaxUploadSizeMb, value);
+
+        result.Value.Should().Be(value);
     }
 }

@@ -1,254 +1,248 @@
-# UAV-GridGuard PMS
+# UAV-PMS — UAV-based Power Line Inspection Management System (Backend)
 
-Backend for UAV-based power-line inspection management. The system is organized as a moderate distributed architecture: Ocelot API Gateway, four ASP.NET Core business services, one internal gRPC service, RabbitMQ background consumers, Redis, PostgreSQL, MinIO object storage for media, and the existing independent FastAPI AI service integration.
+Capstone project (SEP490). The system manages the full lifecycle of drone inspections on power transmission lines:
+project setup and readiness assessment, mission dispatch, on-site check-in, image/video upload, AI defect detection,
+result review, maintenance tickets, and PDF inspection reports.
 
-## Architecture
+This repository is the **Backend** (.NET 9 microservices behind an Ocelot API Gateway). Related repositories:
+
+| Component | Repository | Role |
+|---|---|---|
+| Backend (this repo) | `Eau-Claire/UavPms_Org` | REST API, business logic, database, realtime, AI integration |
+| Frontend | [`Eau-Claire/UavPms_FE`](https://github.com/Eau-Claire/UavPms_FE) | Angular web app for the 5 roles |
+| AI model | [`Eau-Claire/Uav-Powerline-Defect-Detection`](https://github.com/Eau-Claire/Uav-Powerline-Defect-Detection) | YOLO defect detection training, deployed on Modal GPU |
+| Telemetry | [`Eau-Claire/uavpms-telemetry-streaming`](https://github.com/Eau-Claire/uavpms-telemetry-streaming) | Streams live drone position over MQTT (EMQX) to the frontend |
+
+Live deployment: <https://uavpms.ddns.net> (Swagger: <https://uavpms.ddns.net/swagger/index.html>).
+
+---
+
+## 1. Business Flows
+
+**Grid model:** Region (City → Ward) → Transmission line → Tower (ordered) → Span.
+A **project** covers **one region and one line**. A **mission** flies a **contiguous range of towers** on that line.
+Project progress is counted by completed missions (no per-tower inspection status, no make-up flights).
+
+| Flow | What it does | Main roles |
+|---|---|---|
+| Sign-in | Password + email OTP, trusted devices, silent token refresh | All roles |
+| Projects | Create a project on one line, activate, close | SystemAdmin, Manager |
+| **MF01** — Readiness assessment | Pick a contiguous tower range, eligible drones, weather, headcount per role | Manager |
+| **MF02** — Mission planning & dispatch | Create a mission from MF01, name the Inspector / Analyst / Technician, all three accept | Manager |
+| **MF03** — Field execution | GPS check-in within a radius of the first tower, flight logs, incidents, live telemetry | Inspector |
+| **MF04** — AI analysis | Upload images (GPS from EXIF) / videos, AI detects defects on Modal GPU, Analyst reviews | Inspector, Analyst |
+| Maintenance | Tickets from confirmed defects, Technician repairs and uploads after-repair photos, Manager verifies | Manager, Technician |
+| Reports | Mission / project reports as PDF (Vietnam time, UTC+7), statistics | Manager, SystemAdmin |
+| Notifications | Realtime in-app bell (SignalR), email, automatic deadline reminders (Hangfire) | All roles |
+
+**Five roles:** `SystemAdmin`, `Manager`, `Inspector`, `Analyst`, `Technician`. A user may hold several roles.
+Except SystemAdmin, every role only sees data **inside its assigned regions** (`UserGeographicScopes`); execution roles
+only see missions they are assigned to. Details: [`docs/contracts/rbac-matrix.md`](docs/contracts/rbac-matrix.md).
+
+---
+
+## 2. Architecture
 
 ```text
-Client / Swagger
-  -> UavPms.ApiGateway (Ocelot)
-      -> IdentityService REST
-      -> OperationsService REST
-      -> AIInspectionService REST
-            -> InspectionEvaluationService gRPC
-            -> RabbitMQ publish DefectDetectedEvent
-      -> NotificationService REST + SignalR + Hangfire
-            -> RabbitMQ consumers
-      -> FastAPI AI service over HTTP when attached to the network
+Browser (Angular FE)
+   │  HTTPS / WebSocket
+   ▼
+UavPms.ApiGateway (Ocelot) ── JWT, CORS, aggregated Swagger
+   ├── IdentityService ........ sign-in, OTP, JWT/refresh tokens, users, roles, trusted devices
+   ├── OperationsService ...... grid assets, drones, projects, MF01–MF03, maintenance, PDF reports, settings
+   │                            (owns the EF Core migrations)
+   ├── AIInspectionService .... media (MinIO), AI analysis queue, Modal GPU over HTTPS, defect review
+   └── NotificationService .... notifications, SignalR /hubs/notifications, Brevo email, Hangfire jobs
+
+Infrastructure: PostgreSQL + PostGIS · RabbitMQ (inter-service events) · Redis · MinIO (S3) · Modal (GPU YOLO)
+Drone telemetry: UAV → MQTT (EMQX) → frontend over WSS directly; it does not pass through the backend and is not stored.
 ```
 
-## Services
-
-| Service | Responsibility | Project |
+| Service | Folder | Notes |
 |---|---|---|
-| API Gateway | Public routing, CORS, gateway health | `UavPms.ApiGateway` |
-| IdentityService | Login, OTP, refresh token, users, roles | `Services/IdentityService` |
-| OperationsService | Regions, substations, lines, towers, assets, missions, inspections, devices, monitor, audit logs | `Services/OperationsService` |
-| AIInspectionService | AI upload/orchestration, result-event processing, Vision Bridge, FastAPI/RabbitMQ integration | `Services/AIInspectionService` |
-| NotificationService | Notifications, SignalR hub, Hangfire jobs, RabbitMQ consumers | `Services/NotificationService` |
-| InspectionEvaluationService | Internal gRPC severity/risk evaluation for AI detections | `Services/InspectionEvaluationService` |
+| API Gateway | `UavPms.ApiGateway` | Single public entry point, `http://localhost:5194` by default |
+| IdentityService | `Services/IdentityService` | |
+| OperationsService | `Services/OperationsService` | Applies DB migrations when `RUN_MIGRATIONS=true` |
+| AIInspectionService | `Services/AIInspectionService` | Images and videos are processed as background jobs; video uses ffmpeg in the image |
+| NotificationService | `Services/NotificationService` | Hangfire dashboard at `/hangfire` |
+| Shared | `Shared/UavPms.Shared.Contracts` | Shared DTOs, enums, constants, events |
 
-## Technology Stack
+Each service follows Clean Architecture: `API` → `Application` (CQRS / MediatR) → `Domain` → `Infrastructure` (EF Core).
+Every response is wrapped in `ApiResponse` (`camelCase`); lists are paginated with `page` / `pageSize`.
 
-ASP.NET Core 9, Ocelot, MediatR, EF Core, PostgreSQL, MinIO (S3), Redis, RabbitMQ, Hangfire, SignalR, JWT Bearer auth, Swagger/OpenAPI, gRPC, Docker Compose.
+**Tech stack:** .NET 9, ASP.NET Core, Ocelot, MediatR, FluentValidation, EF Core + Npgsql/NetTopologySuite,
+PostgreSQL 17 + PostGIS, RabbitMQ, Redis, MinIO, Hangfire, SignalR, QuestPDF, Serilog, xUnit + Testcontainers,
+Docker Compose, GitHub Actions.
 
-## Run
+---
 
-```bash
-dotnet restore UavPms.sln
-dotnet build UavPms.sln -c Release --no-restore
-dotnet test UavPms.sln -c Release --no-build
-docker compose up -d --build
-```
+## 3. Running Locally
 
-Run one service's tests while iterating:
+### 3.1. Prerequisites
 
-```bash
-dotnet test Services/IdentityService/UavPms.IdentityService.Tests/UavPms.IdentityService.Tests.csproj
-dotnet test Services/OperationsService/UavPms.OperationsService.Tests/UavPms.OperationsService.Tests.csproj
-dotnet test Services/OperationsService/UavPms.OperationsService.IntegrationTests/UavPms.OperationsService.IntegrationTests.csproj
-dotnet test Services/NotificationService/UavPms.NotificationService.Tests/UavPms.NotificationService.Tests.csproj
-```
+- Docker Desktop (or Docker Engine + Compose v2)
+- .NET SDK 9 (only to build or run tests outside Docker)
+- `psql` (PostgreSQL client) to run the seed script
+- Node.js 20+ to run the frontend
+- A free [Brevo](https://www.brevo.com) account to send OTP emails (sign-in always requires an OTP; there is no bypass)
 
-Gateway: `http://localhost:5194`
+### 3.2. Create the Docker network and a PostGIS database
 
-RabbitMQ management: `http://localhost:15672` (`guest` / `guest` by default)
-
-Internal gRPC: `inspectionevaluationservice:8080`; health endpoint: `inspectionevaluationservice:8081/health`.
-
-The FastAPI AI service source is not part of this repository. If you have its image, run it on the same Compose network with:
+The backend compose file does not start PostgreSQL (on the server it runs separately), so locally start a PostGIS
+container on the `uavpms-infra` network:
 
 ```bash
-FASTAPI_AI_IMAGE=<your-fastapi-image> docker compose --profile fastapi-ai up -d --build
+docker network create uavpms-infra
+docker run -d --name uavpms-db --network uavpms-infra \
+  -e POSTGRES_USER=uavpms -e POSTGRES_PASSWORD=uavpms_local -e POSTGRES_DB=uavpms \
+  -p 127.0.0.1:5432:5432 postgis/postgis:17-3.5
 ```
 
-## Environment
+### 3.3. Create `.env` in the repository root
 
-Required production variables:
+This file is never committed. A local template (replace the secrets):
 
 ```env
-DB_CONNECTION=
-HANGFIRE_DB_CONNECTION=
-JWT_SECRET=
+ASPNETCORE_ENVIRONMENT=Development
+RUN_MIGRATIONS=true
+
+DB_CONNECTION=Host=uavpms-db;Port=5432;Database=uavpms;Username=uavpms;Password=uavpms_local
+HANGFIRE_DB_CONNECTION=Host=uavpms-db;Port=5432;Database=uavpms;Username=uavpms;Password=uavpms_local
+
+JWT_SECRET=<random string, at least 32 characters>
 JWT_ISSUER=UavPms
 JWT_AUDIENCE=UavPmsClient
 JWT_EXPIRY_MINUTES=60
-# Media storage: MinIO S3 API (port 9000, not the 9001 console). Without these, files go to local disk.
+
+REDIS_PASSWORD=<redis password>
+RABBITMQ_USER=uavpms
+RABBITMQ_PASSWORD=<rabbitmq password>
+INTERNAL_SERVICES_SHARED_KEY=<random string>
+AIService_ServiceKey=<random string>
+
+# OTP email (Brevo): API key + a sender address verified in Brevo
+BREVO_API_KEY=<api key>
+BREVO_FROM_EMAIL=<sender email>
+BREVO_FROM_NAME=UavPms System
+
+# Optional — store media in MinIO; leave empty to store files on the container disk
 MINIO_ENDPOINT=
 MINIO_ACCESS_KEY=
 MINIO_SECRET_KEY=
 MINIO_BUCKET=uav-media
 MINIO_USE_SSL=false
-# Base of the URLs handed to clients (e.g. an HTTPS proxy in front of MinIO); defaults to the endpoint.
 MINIO_PUBLIC_BASE_URL=
-BREVO_API_KEY=
-BREVO_FROM_EMAIL=
-BREVO_FROM_NAME=UavPms System
-RABBITMQ_USER=guest
-RABBITMQ_PASSWORD=guest
+
+# Optional — AI on Modal GPU; when empty, AI analysis runs fail but every other flow works
+MODAL_URL=
+MODAL_KEY=
+MODAL_SECRET=
 ```
 
-Optional:
+Wrap values that contain special characters in single quotes (`'...'`).
 
-```env
-RUN_MIGRATIONS=false
-MOCK_AI_ENABLED=false
-MOCK_AI_CATEGORY_CODE=
-MOCK_AI_CONFIDENCE=0.92
-GATEWAY_HTTP_PORT=5194
-RABBITMQ_MANAGEMENT_PORT=15672
+### 3.4. Build and start the backend
+
+```bash
+docker compose up -d --build
+docker compose logs -f operationsservice   # wait until the migrations have been applied
 ```
 
-### Gateway CORS
+On first start OperationsService creates the whole schema (migrations) and seeds the roles, defect categories and
+default `SystemSettings`. Once the schema exists you can set `RUN_MIGRATIONS=false` again.
 
-Allowed browser origins live in `UavPms.ApiGateway/appsettings.json` (`Cors:AllowedOrigins`), so they load in every
-environment, including a VPS that runs with `ASPNETCORE_ENVIRONMENT=Development`. To allow a new frontend, add its
-origin there and redeploy; do not add `Cors__AllowedOrigins__*` env vars (arrays merge by index and silently replace entries).
+Check: <http://localhost:5194/health> returns `200`. Each service exposes Swagger when `ASPNETCORE_ENVIRONMENT=Development`.
 
-## REST API Demo
+### 3.5. Seed a sample region and your admin account
 
-All public routes go through Ocelot. Representative PRN232 CRUD/search/filter/sort/pagination resource:
-
-```http
-POST   /api/v1/missions
-GET    /api/v1/missions?page=1&pageSize=10&search=line&status=Pending&sortBy=createdAt&sortDescending=true
-GET    /api/v1/missions/{id}
-PUT    /api/v1/missions/{id}
-DELETE /api/v1/missions/{id}
+```bash
+psql "postgresql://uavpms:uavpms_local@localhost:5432/uavpms" \
+  -v admin_email=you@gmail.com -v admin_password='Passw0rd@123' \
+  -f scripts/seed_local_dev.sql
 ```
 
-Other route groups:
+The script creates the Ho Chi Minh City region with 2 wards, a `SystemAdmin` account with your email (so you receive
+the OTP), and assigns the HCMC region scope to every active user. It is safe to run more than once. The password needs
+8+ characters with upper case, lower case, a digit and a special character.
 
-| Route | Service |
-|---|---|
-| `/api/v1/auth`, `/api/v1/users` | IdentityService |
-| `/api/v1/regions`, `/substations`, `/lines`, `/towers`, `/assets`, `/missions`, `/inspections`, `/devices`, `/monitor`, `/audit-logs` | OperationsService |
-| `/api/v1/ai-analysis`, `/api/v1/vision`, `/api/v1/missions/{id}/ai-analysis` | AIInspectionService |
-| `/api/v1/notifications`, `/hubs/notifications`, `/hangfire` | NotificationService |
-| `/health`, `/health/identity`, `/health/operations`, `/health/ai-inspection`, `/health/notifications` | Gateway/downstream health |
+Then sign in with that email, enter the OTP from your inbox, and create data through the UI in the normal order:
+line → towers → drones → users with roles (and regions) → project → MF01 → MF02 → ...
 
-Swagger is exposed by each REST service when running in Development. For direct local development, run a service and open `/swagger`.
+### 3.6. Run the frontend
 
-## gRPC Workflow
+```bash
+git clone https://github.com/Eau-Claire/UavPms_FE.git
+cd UavPms_FE
+npm ci
+npm start        # http://localhost:5173
+```
 
-Contract: `Protos/inspection_evaluation.proto`
+The frontend dev build calls the production API by default. To use your local backend, set `apiBaseUrl` in
+`src/environments/environment.development.ts` to `http://localhost:5194/api/v1`. The gateway already allows CORS from
+`http://localhost:5173`.
 
-Shared RabbitMQ event contracts: `Shared/UavPms.Shared.Contracts/Events`
+---
 
-Server: `Services/InspectionEvaluationService/Services/InspectionEvaluationGrpcService.cs`
+## 4. Testing
 
-Client: `Services/AIInspectionService/Infrastructure/Grpc/GrpcInspectionEvaluationClient.cs`
+```bash
+dotnet restore UavPms.sln
+dotnet build UavPms.sln -c Release --no-restore
+dotnet test UavPms.sln -c Release --no-build          # everything (integration tests need Docker for Testcontainers)
+```
 
-Workflow:
+Run one project or one class while iterating:
 
-1. Python AI worker publishes AI result events to RabbitMQ.
-2. `ProcessAiAnalysisResultCommandHandler` resolves media/category and calls `InspectionEvaluationService.EvaluateDetection`.
-3. gRPC returns severity, risk level, priority score, and immediate-alert decision.
-4. AIInspectionService saves anomaly/alert metadata and preserves fallback behavior if gRPC is temporarily unavailable.
+```bash
+dotnet test Services/OperationsService/UavPms.OperationsService.Tests/UavPms.OperationsService.Tests.csproj
+dotnet test Services/OperationsService/UavPms.OperationsService.IntegrationTests/UavPms.OperationsService.IntegrationTests.csproj \
+  --filter "FullyQualifiedName~Be204MaintenanceV3Gate5Tests"
+```
 
-## RabbitMQ Workflow
+- Unit tests: xUnit + EF InMemory, one `*.Tests` project per service.
+- Gate 5 / integration tests: `WebApplicationFactory<Program>` in-process with real PostgreSQL + PostGIS via
+  Testcontainers and real JWTs; no running server needed.
+- API tests through the gateway (need the stack running): `tests/playwright-api`, `api-test`.
 
-RabbitMQ is preserved as the asynchronous broker.
+Full catalog: [`tests/TEST_CATALOG.md`](tests/TEST_CATALOG.md).
 
-Producer examples:
+---
 
-- `OperationsService` publishes `MissionCreatedEvent` after creating a mission.
-- `AIInspectionService` publishes `DefectDetectedEvent` after a critical evaluated AI defect.
+## 5. Deployment (CI/CD)
 
-Consumers:
-
-- `NotificationService.Infrastructure.Messaging.MissionCreatedConsumer`
-- `NotificationService.Infrastructure.Messaging.DefectDetectedConsumer`
-
-The consumers run as `BackgroundService`, use manual ack/nack, log processing failures, and create in-app notifications.
-
-Demo:
-
-1. Start `docker compose up -d --build`.
-2. Open RabbitMQ management at `http://localhost:15672`.
-3. Create a mission through `POST /api/v1/missions`; observe `MissionCreatedEvent`.
-4. Publish an AI result event with a high-confidence emergency category; observe `DefectDetectedEvent` and NotificationService logs.
-
-## Background Jobs
-
-NotificationService owns Hangfire jobs:
-
-- `CleanupJob`
-- `DailySummaryJob`
-- `PushNotificationsJob`
-- `ScheduledNotificationJob`
-
-Dashboard: `/hangfire` when Hangfire connection is configured.
-
-RabbitMQ consumers are also meaningful background workers and are suitable for live demonstration through service logs.
-
-## PRN232 Compliance Checklist
-
-| Requirement | Implementation |
-|---|---|
-| ASP.NET Core REST API | Four REST services under `Services/*Service/Controllers` |
-| RESTful CRUD | `OperationsService/Controllers/MissionController.cs` |
-| Layered architecture | Each service has `Application`, `Domain`, `Infrastructure`, `Controllers` |
-| JWT authentication | `Program.cs` in each REST service, `[Authorize]` controllers |
-| Searching | `GET /api/v1/missions?search=...` and other list endpoints |
-| Filtering | `GET /api/v1/missions?status=...`, audit/table/action filters |
-| Sorting | `GET /api/v1/missions?sortBy=createdAt&sortDescending=true` |
-| Pagination | `page`, `pageSize`, `PaginationMetaData` responses |
-| EF Core | Service-local `Infrastructure/Persistence/ApplicationDbContext.cs` |
-| Relational database | PostgreSQL connection via `DB_CONNECTION` |
-| Media storage | MinIO (S3 API) via `MINIO_*`; DB stores `bucket/object` keys, services return full URLs |
-| Dependency Injection | `Application/DependencyInjection.cs`, `Infrastructure/DependencyInjection.cs` |
-| Configuration management | `appsettings.json`, Docker env vars |
-| Logging | Serilog console logging |
-| Global exception handling | `Middlewares/GlobalExceptionHandler.cs` |
-| Background processing | RabbitMQ `BackgroundService` consumers, Hangfire jobs |
-| Message broker | RabbitMQ producer/consumer workflows |
-| Independent gRPC service | `Services/InspectionEvaluationService` |
-| RabbitMQ to gRPC interaction | AI result consumer calls `IInspectionEvaluationClient` |
-| Docker containerization | Dockerfile per service |
-| Docker Compose deployment | `docker-compose.yml` |
-| Swagger/OpenAPI | `ConfigureSwaggerOptions.cs` in REST services |
-| End-to-end workflow | AI result event -> gRPC evaluation -> DB save -> RabbitMQ event -> notification consumer |
-| README | This document |
-
-## Team Responsibilities
-
-| Member | Responsibility |
-|---|---|
-| Member 1 | Identity, JWT, users, roles |
-| Member 2 | Operations CRUD, EF Core, PostgreSQL schema |
-| Member 3 | AIInspectionService, FastAPI integration, gRPC integration |
-| Member 4 | NotificationService, RabbitMQ consumers, Hangfire, deployment |
-
-## Defense 1.1 Changes
-
-Shipped on `main` and `defense-1.1` (same commit on both branches).
-
-| Area | Change |
-|---|---|
-| Gateway CORS | Origins moved to `appsettings.json`; SignalR `/hubs/notifications/negotiate` works from the Vercel frontend. |
-| MF01 weather | Forecast snapshot uses `findings.weather.windGustMs`; assessments saved with the legacy `peakGustMetersPerSecond` key get `windGustMs` added when read, so the gust value shows instead of "—". |
-| MF01 cancel | Cancelling a mission returns its assessment to `Ready` only while `ValidUntil` and `PlannedEnd` are both still in the future; otherwise it becomes `Expired`. |
-| MF01 reschedule | `POST /api/v1/pre-mission-assessments/{id}/re-evaluate` accepts optional `plannedStart` / `plannedEnd`; an invalid window returns `INVALID_PLANNED_TIME` and nothing is saved. |
-| Change password | `POST /api/v1/users/change-password` needs `oldPassword` or an `X-StepUp-Token`. Error codes: `CURRENT_CREDENTIAL_REQUIRED`, `INVALID_OLD_PASSWORD`, `PASSWORD_REUSED`, `WEAK_PASSWORD` (8+ chars with upper, lower, digit, special). |
-| Sessions | Changing or resetting a password revokes refresh tokens and trusted devices in the same save. Access tokens already issued stay valid until they expire. |
-| Mission realtime | Every member acceptance pushes `CONFIRMED`, and a member postponing their assignment pushes `POSTPONED`, so the mission detail updates without reload. |
-| Mission list | `regionId` / `regionName` are returned for the region column. |
-
-### Who sees and changes what in a mission
-
-| Data | View | Change |
+| Workflow | Trigger | What it does |
 |---|---|---|
-| Mission, team, flight logs, incidents, activity | SystemAdmin; Manager of the region; assigned Inspector / Analyst / Technician with the region | Manager manages; Inspector flies |
-| Media upload | Same as mission | Assigned Inspector or Analyst (Manager cannot upload); mission must be executing or completed |
-| AI detections / defects | Same as mission | Assigned Analyst or SystemAdmin reviews |
-| Maintenance tasks from defects | Same as mission | Manager creates, assigns, closes; Technician updates status, proof, materials |
+| `ci.yml` (Backend CI) | Push / PR | Restore, Release build, tests with Postgres/Redis/RabbitMQ in CI, Docker build check |
+| `deploy.yml` | After green CI on `main` (approval on the `production` environment) | SSH to the VPS, verify migrations are applied, `docker compose up`, health checks |
+| `ef-core-migrations.yml` | Manual | Rehearses migrations on a copy of the DB and produces a checksummed script |
+| `ef-core-migrations-apply.yml` | Manual, after a rehearsal | Backs up the production DB, applies the migrations, verifies |
 
-## Troubleshooting
+Migrations live only in OperationsService and reach production only through the two workflows above (no manual SQL).
 
-- If the browser reports a CORS error on the gateway, check the origin is listed in `UavPms.ApiGateway/appsettings.json`.
-- If `docker compose config` fails, check `.env` quoting first, especially secret values.
-- If Hangfire does not start, configure `HANGFIRE_DB_CONNECTION` or `DB_CONNECTION`.
-- If RabbitMQ consumers do not start, verify `rabbitmq` is healthy and `RabbitMQ__HostName=rabbitmq`.
-- If gRPC evaluation is unavailable, AIInspectionService logs a warning and uses its fallback critical-alert rule to preserve existing AI result processing behavior.
-- If Docker restore fails without `network: host`, run the compose build path, which is configured with host networking for restore.
+---
+
+## 6. Documentation
+
+| Topic | File |
+|---|---|
+| Overall business specification | [`docs/MASTER_SYSTEM_SPEC.md`](docs/MASTER_SYSTEM_SPEC.md) |
+| Endpoint list | [`docs/contracts/api-index.md`](docs/contracts/api-index.md), [`docs/contracts/openapi.json`](docs/contracts/openapi.json) |
+| Permissions by role / region | [`docs/contracts/rbac-matrix.md`](docs/contracts/rbac-matrix.md) |
+| SignalR & MQTT | [`docs/contracts/realtime-events.md`](docs/contracts/realtime-events.md) |
+| Backend ↔ frontend changes | [`docs/contracts/HANDOFF.md`](docs/contracts/HANDOFF.md) |
+| Database design | [`docs/database-design/README.md`](docs/database-design/README.md) |
+| Code conventions, service architecture | [`docs/conventions.md`](docs/conventions.md), [`docs/service-architecture.md`](docs/service-architecture.md) |
+| Requirements per batch (spec, acceptance) | [`specs/`](specs/), traceability in [`specs/RTM.md`](specs/RTM.md) |
+| Diagrams (use case, sequence, class, activity) | [`docs/diagrams/`](docs/diagrams/) |
+
+---
+
+## 7. Troubleshooting
+
+- **`docker compose up` complains about a missing variable:** check `.env` has every variable from section 3.3, especially `REDIS_PASSWORD`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`, `JWT_SECRET`, `DB_CONNECTION`.
+- **Services cannot reach the database:** the `uavpms-db` container must be on the `uavpms-infra` network and `DB_CONNECTION` must use `Host=uavpms-db`.
+- **No OTP email arrives:** check `BREVO_API_KEY`, that the sender address is verified in Brevo, and the `identityservice` logs.
+- **Signed in but no data is visible:** the user has no region scope yet; a SystemAdmin assigns regions in user management.
+- **CORS error in the browser:** add the frontend origin to `Cors:AllowedOrigins` in `UavPms.ApiGateway/appsettings.json`.
+- **AI analysis fails:** `MODAL_URL`, `MODAL_KEY` and `MODAL_SECRET` are not set in `.env` (the `Modal__Url` / `Modal__Key` / `Modal__Secret` names also work).
+- **Large images are rejected:** the upload limit is 50 MB at most (`Media:MaxUploadSizeMb` in system settings, capped at 50 by the gateway).

@@ -37,7 +37,7 @@ public class MissionAiGpsDto
 public class MissionAiDetectionDto
 {
     public Guid Id { get; set; }
-    public Guid MediaId { get; set; }
+    public Guid? MediaId { get; set; }
     public Guid? AnalysisRunId { get; set; }
     public string? ExecutionLocation { get; set; }
     public Guid? SupersededById { get; set; }
@@ -56,7 +56,9 @@ public class MissionAiDetectionDto
     public string? ImageUrl { get; set; }
     public string? CropUrl { get; set; }
     public MissionAiGpsDto? Gps { get; set; }
+    public string? TargetAssetType { get; set; }
     public Guid? TowerId { get; set; }
+    public Guid? SpanId { get; set; }
     public string ValidationStatus { get; set; } = string.Empty;
     /// <summary>Derived: "Manual" when AnalysisRunId is null, otherwise the run model name.</summary>
     public string AiSource { get; set; } = string.Empty;
@@ -64,7 +66,6 @@ public class MissionAiDetectionDto
     public string AnalystNotes { get; set; } = string.Empty;
     public string? AnalystFeedback { get; set; }
     public string? MaintenanceTaskId { get; set; }
-    public string? EmergencyAlertId { get; set; }
     public MissionAiBoundingBoxDto? BoundingBox { get; set; }
     public string RawBoundingBox { get; set; } = string.Empty;
     public DateTime? ValidatedAt { get; set; }

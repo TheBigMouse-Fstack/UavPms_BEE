@@ -1,0 +1,98 @@
+---
+title: Identity, access and geography
+---
+erDiagram
+    Users {
+        uuid Id PK
+        text Email
+        text FullName
+        bool IsEmailVerified
+        text Phone
+        text Status
+    }
+    Roles {
+        int Id PK
+        int Id PK
+        text Description
+        text RoleName
+    }
+    UserRoles {
+        uuid UserId PK,FK
+        int RoleId PK,FK
+        timestamptz AssignedAt
+    }
+    RefreshTokens {
+        uuid Id PK
+        text DeviceInfo
+        timestamptz ExpiresAt
+        timestamptz RevokedAt "nullable"
+        text TokenHash
+        uuid UserId FK
+    }
+    TrustedDevices {
+        uuid Id PK
+        text DeviceTokenHash
+        timestamptz ExpiresAt
+        timestamptz LastUsedAt
+        text UserAgent
+        uuid UserId FK
+    }
+    UserGeographicScopes {
+        uuid Id PK
+        uuid RegionId FK
+        uuid UserId FK
+    }
+    Regions {
+        uuid Id PK
+        text Code
+        text Description
+        geometry Geom
+        bool IsActive
+        text Name
+        uuid ParentId FK "nullable"
+        text Type
+    }
+    TransmissionLines {
+        uuid Id PK
+        text Description
+        bool IsActive
+        text LineCode
+        text Name
+        uuid RegionId FK
+        int VoltageKv
+    }
+    Towers {
+        uuid Id PK
+        text Address
+        geometry Geom
+        bool IsActive
+        uuid RegionId FK
+        int SequenceOrder
+        text TowerCode
+        text TowerType
+        uuid TransmissionLineId FK "nullable"
+    }
+    Spans {
+        uuid Id PK
+        uuid FromTowerId FK
+        linestring Geom
+        bool IsActive
+        float LengthMeters
+        int SequenceOrder
+        text SpanCode
+        uuid ToTowerId FK
+        uuid TransmissionLineId FK
+    }
+    Users ||--o{ RefreshTokens : "UserId"
+    Regions |o--o{ Regions : "ParentId"
+    Towers ||--o{ Spans : "FromTowerId"
+    Towers ||--o{ Spans : "ToTowerId"
+    TransmissionLines ||--o{ Spans : "TransmissionLineId"
+    Regions ||--o{ Towers : "RegionId"
+    TransmissionLines |o--o{ Towers : "TransmissionLineId"
+    Regions ||--o{ TransmissionLines : "RegionId"
+    Users ||--o{ TrustedDevices : "UserId"
+    Regions ||--o{ UserGeographicScopes : "RegionId"
+    Users ||--o{ UserGeographicScopes : "UserId"
+    Roles ||--o{ UserRoles : "RoleId"
+    Users ||--o{ UserRoles : "UserId"

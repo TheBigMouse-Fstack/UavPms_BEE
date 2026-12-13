@@ -6,6 +6,7 @@ using UavPms.AIInspectionService.Application.Common.Security;
 using UavPms.AIInspectionService.Domain.Entities;
 using UavPms.AIInspectionService.Domain.Interfaces.Repositories;
 using UavPms.AIInspectionService.Application.Common.Exceptions;
+using UavPms.Shared.Contracts.Settings;
 
 namespace UavPms.AIInspectionService.Application.Features.AIAnalysis.Queries.GetAnalysisById;
 
@@ -19,17 +20,20 @@ public class GetAIAnalysisByIdQueryHandler
     private readonly IGenericRepository<InspectionMedia> _mediaRepository;
     private readonly IGenericRepository<Mission> _missionRepository;
     private readonly IMissionAccessPolicy _accessPolicy;
+    private readonly IMediaUrlSigner _urlSigner;
 
     public GetAIAnalysisByIdQueryHandler(
         IGenericRepository<AIAnalysisRun> repository,
         IGenericRepository<InspectionMedia> mediaRepository,
         IGenericRepository<Mission> missionRepository,
-        IMissionAccessPolicy accessPolicy)
+        IMissionAccessPolicy accessPolicy,
+        IMediaUrlSigner? urlSigner = null)
     {
         _repository = repository;
         _mediaRepository = mediaRepository;
         _missionRepository = missionRepository;
         _accessPolicy = accessPolicy;
+        _urlSigner = urlSigner ?? NoOpMediaUrlSigner.Instance;
     }
 
     public async Task<AIAnalysisDetailResult> Handle(
@@ -42,11 +46,12 @@ public class GetAIAnalysisByIdQueryHandler
         var media = await _mediaRepository.GetByIdAsync(entity.MediaId, false, cancellationToken)
             ?? throw new KeyNotFoundException($"InspectionMedia with ID '{entity.MediaId}' was not found.");
 
-        var mission = await _missionRepository.GetByIdAsync(media.MissionId, false, cancellationToken)
-            ?? throw new KeyNotFoundException($"Mission with ID '{media.MissionId}' was not found.");
+        var missionId = media.MissionId ?? throw new KeyNotFoundException($"Mission for media '{media.Id}' was not found.");
+        var mission = await _missionRepository.GetByIdAsync(missionId, false, cancellationToken)
+            ?? throw new KeyNotFoundException($"Mission with ID '{missionId}' was not found.");
         // Kết quả phân tích thuộc nhiệm vụ: cùng quyền xem defect (spec §4).
         if (!await _accessPolicy.CanViewAsync(mission))
-            throw new ForbiddenException("MISSION_DEFECT_ACCESS_DENIED");
+            throw new KeyNotFoundException($"AI analysis run with ID '{request.Id}' was not found.");
 
         return new AIAnalysisDetailResult
         {
@@ -54,13 +59,13 @@ public class GetAIAnalysisByIdQueryHandler
             UploadedBy = entity.RequestedBy,
             RequestedBy = entity.RequestedBy,
             MediaId = entity.MediaId,
-            MissionId = media.MissionId,
+            MissionId = missionId,
             TowerId = media.TowerId,
             UavId = entity.UavId,
             ExecutionLocation = entity.ExecutionLocation,
             ModelName = entity.ModelName,
             ModelVersion = entity.ModelVersion,
-            FileUrl = media.FileUrl,
+            FileUrl = _urlSigner.Sign(media.FileUrl) ?? media.FileUrl,
             MediaType = media.MediaType,
             AnalysisType = entity.AnalysisType,
             Status = entity.Status,

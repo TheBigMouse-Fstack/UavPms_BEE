@@ -38,13 +38,15 @@ public class ListMissionsQueryHandler : IRequestHandler<ListMissionsQuery, Pagin
             Id = mission.Id,
             MissionCode = mission.MissionCode,
             Title = mission.Title,
+            ProjectId = mission.ProjectId,
+            ProjectCode = mission.Project?.ProjectCode,
+            ProjectName = mission.Project?.Name,
             RegionId = mission.RegionId,
             RegionName = mission.Region?.Name,
             PreMissionAssessmentId = mission.PreMissionAssessmentId,
             PreMissionAssessmentCode = mission.PreMissionAssessmentId is Guid assessmentId
                 ? AssessmentMappingExtensions.AssessmentCode(assessmentId)
                 : null,
-            RouteData = string.Empty,
             AssignedToUserId = mission.PrimaryInspectorId() ?? Guid.Empty,
             AssignedToEmail = mission.PrimaryInspector()?.Email ?? string.Empty,
             DroneCode = string.Empty,

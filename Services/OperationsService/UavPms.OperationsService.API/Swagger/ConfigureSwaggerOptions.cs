@@ -1,7 +1,10 @@
 using Asp.Versioning.ApiExplorer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.OpenApi.Any;
 using Microsoft.OpenApi.Models;
+using UavPms.OperationsService.Application.Features.Missions.DTOs;
+using UavPms.OperationsService.Domain.Enums;
 using Swashbuckle.AspNetCore.SwaggerGen;
 
 namespace UavPms.OperationsService.API.Swagger;
@@ -25,6 +28,7 @@ public class ConfigureSwaggerOptions : IConfigureOptions<SwaggerGenOptions>
             }
         }
         
+
         // Định nghĩa Schema bảo mật Bearer Token cho Swagger
         options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
         {

@@ -12,7 +12,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using NetTopologySuite.Geometries;
-using UavPms.OperationsService.API.Hubs;
+using UavPms.OperationsService.API.Controllers;
 using UavPms.OperationsService.Domain.Entities;
 using UavPms.OperationsService.Domain.Enums;
 using UavPms.OperationsService.Infrastructure.Persistence;
@@ -22,9 +22,9 @@ namespace UavPms.OperationsService.IntegrationTests;
 /// <summary>
 /// BE-REQ-101 Gate 5: chạy pipeline ASP.NET Core thật (Controller, Service, JWT Bearer thật) của OperationsService.
 /// Chỉ thay lớp lưu trữ bằng EF Core InMemory (tên DB riêng cho từng factory) để test chạy được khi máy không có Docker.
-/// Lấy kiểu public TelemetryHub của assembly API làm điểm vào vì <c>Program</c> là internal; factory chỉ dùng assembly của nó.
+/// Lấy kiểu public DronesController của assembly API làm điểm vào vì <c>Program</c> là internal; factory chỉ dùng assembly của nó.
 /// </summary>
-public sealed class Be101ApiFactory : WebApplicationFactory<TelemetryHub>
+public sealed class Be101ApiFactory : WebApplicationFactory<DronesController>
 {
     public const string JwtSecret = "be101-gate5-signing-key-0123456789-abcdef";
     public const string JwtIssuer = "UavPms";
@@ -43,7 +43,6 @@ public sealed class Be101ApiFactory : WebApplicationFactory<TelemetryHub>
                 ["Jwt:SecretKey"] = JwtSecret,
                 ["Jwt:Issuer"] = JwtIssuer,
                 ["Jwt:Audience"] = JwtAudience,
-                ["Mqtt:Enabled"] = "false",
                 ["RunMigrations"] = "false"
             });
         });
@@ -63,7 +62,7 @@ public sealed class Be101ApiFactory : WebApplicationFactory<TelemetryHub>
                 .UseInMemoryDatabase(_databaseName)
                 .ConfigureWarnings(w => w.Ignore(Microsoft.EntityFrameworkCore.Diagnostics.InMemoryEventId.TransactionIgnoredWarning)));
 
-            // Job nền (MQTT, outbox, hết hạn assessment...) không thuộc phạm vi Gate 5 và làm host dừng khi DB là InMemory.
+            // Job nền (outbox, hết hạn assessment...) không thuộc phạm vi Gate 5 và làm host dừng khi DB là InMemory.
             services.RemoveAll<IHostedService>();
         });
     }
@@ -76,7 +75,7 @@ public sealed class Be101World : IDisposable
 
     public Be101ApiFactory Factory { get; } = new();
 
-    public sealed record RegionSeed(Guid RegionId, List<Guid> TowerIds);
+    public sealed record RegionSeed(Guid RegionId, List<Guid> TowerIds, Guid? ProjectId = null);
 
     public HttpClient Client(Guid userId, params string[] roles)
     {
@@ -121,19 +120,48 @@ public sealed class Be101World : IDisposable
         WithDbAsync(async db =>
         {
             var tag = Guid.NewGuid().ToString("N")[..8];
-            var region = new Region { Code = $"R-{tag}", Name = $"Region {tag}", Type = "Province" };
+            var parent = new Region { Code = $"P-{tag}", Name = $"Province {tag}", Type = "Province" };
+            var region = new Region { Code = $"R-{tag}", Name = $"Region {tag}", Type = "Ward", ParentId = parent.Id };
+            // BE-REQ-226: dự án gắn 1 tuyến; 2 cột seed nằm liền nhau trên tuyến đó.
+            var line = new TransmissionLine { RegionId = region.Id, LineCode = $"LN-{tag}", Name = $"Line {tag}" };
             var towers = Enumerable.Range(0, 2)
                 .Select(i => new Tower
                 {
                     RegionId = region.Id,
+                    TransmissionLineId = line.Id,
+                    SequenceOrder = i + 1,
                     TowerCode = $"T-{tag}-{i}",
                     Geom = new Point(105.85, 21.03 + i * 0.001) { SRID = 4326 }
                 })
                 .ToList();
-            db.Regions.Add(region);
+            var fixtureManager = new User
+            {
+                Id = Guid.NewGuid(),
+                FullName = $"Fixture Mgr {tag}",
+                Email = $"prj-mgr-{tag}@gate5.test",
+                Phone = string.Empty,
+                Status = "Inactive",
+                IsEmailVerified = true
+            };
+            var project = new InspectionProject
+            {
+                Id = Guid.NewGuid(),
+                ProjectCode = $"PRJ-{tag}",
+                Name = $"Project {tag}",
+                RegionId = region.Id,
+                TransmissionLineId = line.Id,
+                ManagerId = fixtureManager.Id,
+                Status = InspectionProjectStatus.Active,
+                StartDate = DateTime.UtcNow.AddDays(-1),
+                EndDate = DateTime.UtcNow.AddDays(30)
+            };
+            db.Regions.AddRange(parent, region);
+            db.TransmissionLines.Add(line);
             db.Towers.AddRange(towers);
+            db.Users.Add(fixtureManager);
+            db.InspectionProjects.Add(project);
             await db.SaveChangesAsync();
-            return new RegionSeed(region.Id, towers.Select(t => t.Id).ToList());
+            return new RegionSeed(region.Id, towers.Select(t => t.Id).ToList(), project.Id);
         });
 
     /// <summary>Người dùng hoạt động trong DB (đủ role) và scope theo các vùng truyền vào; SystemAdmin thường không có scope.</summary>
@@ -270,11 +298,13 @@ public sealed class Be101World : IDisposable
         int? technicianCount = 1,
         IEnumerable<Guid>? droneIds = null,
         string? idempotencyKey = null,
-        int? maxDronesLimit = 1)
+        int? maxDronesLimit = 1,
+        Guid? projectId = null)
     {
         var payload = new Dictionary<string, object?>
         {
             ["regionId"] = region.RegionId,
+            ["projectId"] = projectId ?? region.ProjectId,
             ["plannedStart"] = DateTime.UtcNow.AddDays(1),
             ["plannedEnd"] = DateTime.UtcNow.AddDays(1).AddHours(4),
             ["towerIds"] = region.TowerIds,

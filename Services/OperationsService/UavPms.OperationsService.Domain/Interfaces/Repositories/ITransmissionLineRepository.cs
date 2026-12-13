@@ -12,7 +12,8 @@ public interface ITransmissionLineRepository : IGenericRepository<TransmissionLi
         string? search,
         string? sortBy = null,
         string? sortOrder = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        bool includeInactive = false);
 
     /// <summary>Lấy chi tiết tuyến kèm cột và khoảng cột trong phạm vi vùng người gọi (ngoài vùng trả null → 404).</summary>
     Task<TransmissionLine?> GetAccessibleDetailByIdAsync(Guid id, CancellationToken cancellationToken = default);
@@ -28,4 +29,7 @@ public interface ITransmissionLineRepository : IGenericRepository<TransmissionLi
 
     /// <summary>Kiểm tuyến vẫn còn ít nhất một cột chưa xóa mềm.</summary>
     Task<bool> HasNonDeletedTowersAsync(Guid lineId, CancellationToken cancellationToken = default);
+
+    /// <summary>Kiểm tuyến đang được dự án tham chiếu (kể cả dự án đã xóa mềm, vì FK tổ hợp tuyến–vùng tính mọi dòng).</summary>
+    Task<bool> HasProjectsAsync(Guid lineId, CancellationToken cancellationToken = default);
 }

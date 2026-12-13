@@ -53,7 +53,6 @@ public class UpdateMissionCommandHandler : IRequestHandler<UpdateMissionCommand,
             throw new BusinessRuleException("MISSION_IMMUTABLE_AFTER_START");
         
         misison.Title = request.Title;
-        misison.RouteData = request.RouteData;
         // Assignment, drone and lifecycle state have dedicated MF01 actions. The
         // generic update endpoint never trusts a client-submitted status.
         misison.Description = request.Description ?? string.Empty;
@@ -71,11 +70,13 @@ public class UpdateMissionCommandHandler : IRequestHandler<UpdateMissionCommand,
             Id = misison.Id,
             MissionCode = misison.MissionCode,
             Title = misison.Title,
+            ProjectId = misison.ProjectId,
+            ProjectCode = misison.Project?.ProjectCode,
+            ProjectName = misison.Project?.Name,
             PreMissionAssessmentId = misison.PreMissionAssessmentId,
             PreMissionAssessmentCode = misison.PreMissionAssessmentId is Guid assessmentId
                 ? AssessmentMappingExtensions.AssessmentCode(assessmentId)
                 : null,
-            RouteData = misison.RouteData,
             AssignedToUserId = misison.AssignedToUserId,
             AssignedToEmail = misison.PrimaryInspector()?.Email ?? string.Empty,
             DroneCode = misison.Uav?.UavCode ?? string.Empty,

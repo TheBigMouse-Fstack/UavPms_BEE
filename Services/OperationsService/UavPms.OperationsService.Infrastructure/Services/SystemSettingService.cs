@@ -100,7 +100,6 @@ public class SystemSettingService : ISystemSettingService
 
     public async Task<AiEvaluationSettingsDto> GetAiEvaluationSettingsAsync(CancellationToken ct = default)
     {
-        var emergencyConfidence = await GetDoubleAsync(SettingKeys.AiEmergencyConfidenceThreshold, 0.80, ct);
         var criticalScore = await GetIntAsync(SettingKeys.AiCriticalScoreThreshold, 90, ct);
         var highScore = await GetIntAsync(SettingKeys.AiHighScoreThreshold, 75, ct);
         var mediumScore = await GetIntAsync(SettingKeys.AiMediumScoreThreshold, 50, ct);
@@ -110,7 +109,7 @@ public class SystemSettingService : ISystemSettingService
         var timeoutSeconds = await GetIntAsync(SettingKeys.AiTimeoutSeconds, 60, ct);
 
         return new AiEvaluationSettingsDto(
-            emergencyConfidence, criticalScore, highScore, mediumScore,
+            criticalScore, highScore, mediumScore,
             emergencyWeight, maxConfidenceWeight, defaultModel, timeoutSeconds);
     }
 
@@ -128,8 +127,7 @@ public class SystemSettingService : ISystemSettingService
     private static readonly string[] KeysWithoutConsumer =
     {
         SettingKeys.AiDefaultPreferredModel,
-        SettingKeys.AiTimeoutSeconds,
-        SettingKeys.ScheduleDefaultPlannedDurationHours
+        SettingKeys.AiTimeoutSeconds
     };
 
     public async Task<IReadOnlyList<SystemSettingDto>> GetAllAsync(string? category = null, CancellationToken ct = default)
@@ -159,25 +157,14 @@ public class SystemSettingService : ISystemSettingService
 
     public async Task<SystemSettingDto> UpdateAsync(string key, string value, CancellationToken ct = default)
     {
+        // #200: chỉ sửa khóa đã có, gõ sai tên không được tạo dòng mới mà không ai đọc.
         var setting = await _db.SystemSettings
-            .FirstOrDefaultAsync(s => s.Key == key && !s.IsDeleted, ct);
+            .FirstOrDefaultAsync(s => s.Key == key && !s.IsDeleted, ct)
+            ?? throw new KeyNotFoundException($"Không tìm thấy cấu hình với mã: {key}");
+        SystemSettingRules.Validate(key, value);
 
-        if (setting == null)
-        {
-            setting = new SystemSetting
-            {
-                Key = key,
-                Value = value,
-                UpdatedAt = DateTime.UtcNow
-            };
-            await _db.SystemSettings.AddAsync(setting, ct);
-        }
-        else
-        {
-            setting.Value = value;
-            setting.UpdatedAt = DateTime.UtcNow;
-        }
-
+        setting.Value = value;
+        setting.UpdatedAt = DateTime.UtcNow;
         await _db.SaveChangesAsync(ct);
         Cache.TryRemove(key, out _);
 

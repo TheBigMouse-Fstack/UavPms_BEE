@@ -5,6 +5,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Moq;
 using UavPms.OperationsService.Application.Common.Exceptions;
+using UavPms.OperationsService.Application.Features.Maintenance.DTOs;
 using UavPms.OperationsService.Domain.Entities;
 using UavPms.OperationsService.Domain.Enums;
 using UavPms.OperationsService.Domain.Interfaces.Services;
@@ -16,19 +17,27 @@ using Xunit;
 namespace UavPms.OperationsService.Tests.Features.Maintenance;
 
 /// <summary>
-/// FR-014 (đủ ảnh trước và sau khi sửa): với phiếu sinh từ khuyết tật, ảnh UAV chụp khuyết tật chính là ảnh "trước sửa
-/// chữa", nên Technician chỉ cần tải ảnh sau. Phiếu không có ảnh khuyết tật gốc vẫn phải có ảnh Before do Technician tải.
+/// BE-REQ-204 (supersede FR-014): bãi bỏ quy tắc coi ảnh UAV chụp khuyết tật là ảnh trước sửa chữa.
+/// Khi gửi nghiệm thu (PendingVerification), Technician luôn phải tải ít nhất 1 ảnh Before và 1 ảnh After.
 /// </summary>
 public class DefectImageAsBeforeProofTests
 {
+    private static UpdateTicketStatusRequest ValidSubmitRequest() => new()
+    {
+        Status = "PendingVerification",
+        RootCause = "Sứ cách điện bị nứt rạn do phóng điện bề mặt lâu ngày",
+        CorrectiveAction = "Thay thế chuỗi sứ cách điện mới đạt chuẩn kỹ thuật",
+        ExecutionMethod = "PowerCut",
+        ActualCompletedAt = DateTime.UtcNow
+    };
+
+    // BE-REQ-229: không còn đòi ảnh Before; chỉ cần ảnh After.
     [Fact]
-    public async Task TicketFromDefectWithImage_OnlyNeedsAfterProof()
+    public async Task TicketFromDefectWithImage_AfterProofIsEnough()
     {
         var (db, service, ticketId) = await SeedAsync(defectImageUrl: "uav-media/defect.jpg", withAfterProof: true);
 
-        var ticket = await service.UpdateTicketStatusAsync(ticketId, "PendingVerification");
-
-        ticket.Status.Should().Be("PendingVerification");
+        (await service.UpdateTicketStatusAsync(ticketId, ValidSubmitRequest())).Status.Should().Be("PendingVerification");
         await db.DisposeAsync();
     }
 
@@ -37,20 +46,18 @@ public class DefectImageAsBeforeProofTests
     {
         var (db, service, ticketId) = await SeedAsync(defectImageUrl: "uav-media/defect.jpg", withAfterProof: false);
 
-        var act = () => service.UpdateTicketStatusAsync(ticketId, "PendingVerification");
+        var act = () => service.UpdateTicketStatusAsync(ticketId, ValidSubmitRequest());
 
-        await act.Should().ThrowAsync<BusinessRuleException>().WithMessage("*REPAIR_PROOF_BEFORE_AFTER_REQUIRED*");
+        await act.Should().ThrowAsync<BusinessRuleException>().WithMessage("*REPAIR_PROOF_AFTER_REQUIRED*");
         await db.DisposeAsync();
     }
 
     [Fact]
-    public async Task DefectWithoutImage_StillNeedsBeforeProof()
+    public async Task DefectWithoutImage_AfterProofIsEnough()
     {
         var (db, service, ticketId) = await SeedAsync(defectImageUrl: "", withAfterProof: true);
 
-        var act = () => service.UpdateTicketStatusAsync(ticketId, "PendingVerification");
-
-        await act.Should().ThrowAsync<BusinessRuleException>().WithMessage("*REPAIR_PROOF_BEFORE_AFTER_REQUIRED*");
+        (await service.UpdateTicketStatusAsync(ticketId, ValidSubmitRequest())).Status.Should().Be("PendingVerification");
         await db.DisposeAsync();
     }
 
@@ -68,18 +75,21 @@ public class DefectImageAsBeforeProofTests
             .Options, technician.Object);
 
         db.Users.Add(new User { Id = technicianId, FullName = "Technician", Status = "Active" });
+        var regionId = Guid.NewGuid();
+        var tower = new Tower { Id = Guid.NewGuid(), RegionId = regionId, TowerCode = "T-PROOF" };
+        db.UserGeographicScopes.Add(new UserGeographicScope { Id = Guid.NewGuid(), UserId = technicianId, RegionId = regionId });
         var media = new InspectionMedia { Id = Guid.NewGuid(), MissionId = Guid.NewGuid(), MediaType = "Image", FileUrl = defectImageUrl, ValidationStatus = "PendingReview" };
         var category = new DefectCategory { Id = 79, CategoryCode = "BIRD_NEST", CategoryName = "Tổ chim", SeverityWeight = 2 };
         var anomaly = new DetectedAnomaly
         {
-            Id = Guid.NewGuid(), MediaId = media.Id, CategoryId = category.Id, BoundingBox = "{}", ValidationStatus = DetectedAnomaly.StatusConfirmed
+            Id = Guid.NewGuid(), MediaId = media.Id, TowerId = tower.Id, CategoryId = category.Id, BoundingBox = "{}", ValidationStatus = DetectedAnomaly.StatusConfirmed
         };
         var ticket = new MaintenanceTicket
         {
             Id = Guid.NewGuid(), TicketCode = "TK-DEF-1", AnomalyId = anomaly.Id, ManagerId = Guid.NewGuid(),
             TechnicianId = technicianId, Status = TicketStatus.InProgress, Description = "Tổ chim"
         };
-        db.AddRange(media, category, anomaly, ticket);
+        db.AddRange(tower, media, category, anomaly, ticket);
         if (withAfterProof)
             db.MaintenanceProofs.Add(new MaintenanceProof { TicketId = ticket.Id, UploadedBy = technicianId, ProofType = MaintenanceProof.ProofTypeAfter, FileUrl = "after.jpg", TechnicianNotes = "" });
         await db.SaveChangesAsync();

@@ -39,7 +39,6 @@ public class GetMyMissionsQueryHandler : IRequestHandler<GetMyMissionsQuery, Lis
             PreMissionAssessmentCode = mission.PreMissionAssessmentId is Guid assessmentId
                 ? AssessmentMappingExtensions.AssessmentCode(assessmentId)
                 : null,
-            RouteData = mission.RouteData ?? string.Empty,
             AssignedToUserId = mission.AssignedToUserId != Guid.Empty ? mission.AssignedToUserId : ((mission.PrimaryInspectorId().HasValue && mission.PrimaryInspectorId().Value != Guid.Empty) ? mission.PrimaryInspectorId().Value : currentUserId),
             AssignedToEmail = mission.PrimaryInspector()?.Email ?? mission.AssignedToUser?.Email ?? string.Empty,
             AssignedToUsername = !string.IsNullOrWhiteSpace(mission.PrimaryInspector()?.FullName) ? mission.PrimaryInspector().FullName : (mission.AssignedToUser?.FullName ?? mission.PrimaryInspector()?.Email ?? string.Empty),
@@ -53,6 +52,9 @@ public class GetMyMissionsQueryHandler : IRequestHandler<GetMyMissionsQuery, Lis
             PlannedEnd = mission.PlannedEnd,
             ConfirmationDeadline = mission.ConfirmationDeadline,
             ManagerInstructions = mission.ManagerInstructions,
+            ProjectId = mission.ProjectId,
+            ProjectCode = mission.Project?.ProjectCode,
+            ProjectName = mission.Project?.Name,
             RegionId = mission.RegionId,
             RegionName = mission.Region?.Name,
             MissionType = mission.MissionType.ToString(),

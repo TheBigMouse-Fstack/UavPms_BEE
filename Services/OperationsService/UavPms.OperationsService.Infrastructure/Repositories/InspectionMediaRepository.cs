@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using UavPms.OperationsService.Domain.Entities;
 using UavPms.OperationsService.Domain.Interfaces.Repositories;
 using UavPms.OperationsService.Infrastructure.Persistence;
+using UavPms.OperationsService.Infrastructure.Services;
 
 namespace UavPms.OperationsService.Infrastructure.Repositories;
 
@@ -46,14 +47,19 @@ public class InspectionMediaRepository : GenericRepository<InspectionMedia>, IIn
             .Include(m => m.DetectedAnomalies)
                 .ThenInclude(a => a.AnalysisRun)
             .Where(m => m.MissionId == missionId)
-            .OrderByDescending(m => m.CapturedAt)
+            .OrderByDescending(m => m.CreatedAt)
+            .ThenByDescending(m => m.Id)
             .ToListAsync();
     }
 
     public async Task<DateTime?> GetLastCapturedAtByTowerAsync(Guid towerId, CancellationToken cancellationToken = default)
     {
-        return await _context.InspectionMedia.AsNoTracking()
-            .Where(m => m.TowerId == towerId)
-            .MaxAsync(m => (DateTime?)m.CapturedAt, cancellationToken);
+        var query = _context.InspectionMedia.AsNoTracking().Where(m => m.TowerId == towerId);
+        if (_context.CurrentUser is { IsAuthenticated: true } current && !RegionScope.IsSystemAdmin(current))
+        {
+            var ids = MissionScope.Operational(_context, current).Select(m => m.Id);
+            query = query.Where(m => m.MissionId.HasValue && ids.Contains(m.MissionId.Value));
+        }
+        return await query.MaxAsync(m => (DateTime?)m.CapturedAt, cancellationToken);
     }
 }

@@ -23,7 +23,8 @@ public class TransmissionLineRepository : GenericRepository<TransmissionLine>, I
         string? search,
         string? sortBy = null,
         string? sortOrder = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool includeInactive = false)
     {
         var query = _access.ApplyToTransmissionLines(_context.TransmissionLines.AsNoTracking());
 
@@ -35,6 +36,10 @@ public class TransmissionLineRepository : GenericRepository<TransmissionLine>, I
         if (isActive.HasValue)
         {
             query = query.Where(l => l.IsActive == isActive.Value);
+        }
+        else if (!includeInactive)
+        {
+            query = query.Where(l => l.IsActive);
         }
 
         if (!string.IsNullOrWhiteSpace(search))
@@ -115,6 +120,9 @@ public class TransmissionLineRepository : GenericRepository<TransmissionLine>, I
 
     public Task<bool> HasNonDeletedTowersAsync(Guid lineId, CancellationToken cancellationToken = default) =>
         _context.Towers.AnyAsync(t => t.TransmissionLineId == lineId && !t.IsDeleted, cancellationToken);
+
+    public Task<bool> HasProjectsAsync(Guid lineId, CancellationToken cancellationToken = default) =>
+        _context.InspectionProjects.IgnoreQueryFilters().AnyAsync(p => p.TransmissionLineId == lineId, cancellationToken);
 
     private static IOrderedQueryable<TransmissionLine> ApplySorting(IQueryable<TransmissionLine> query, string? sortBy, string? sortOrder)
     {

@@ -22,8 +22,8 @@ public class Mission : BaseEntity
     public DateTime? StartedAt { get; set; }
     public DateTime? EndedAt { get; set; }
     public string Description { get; set; } = string.Empty;
+    public Guid? ProjectId { get; set; }
     public Guid? RegionId { get; set; }
-    public Guid? ScheduleId { get; set; }
     public MissionType MissionType { get; set; } = MissionType.AdHoc;
     public string? TriggerReason { get; set; }
     public DateTime? PlannedStart { get; set; }
@@ -45,8 +45,8 @@ public class Mission : BaseEntity
     public virtual User? Manager { get; set; }
     public virtual User? AssignedToUser { get; set; }
     public virtual Uav? Uav { get; set; }
+    public virtual InspectionProject? Project { get; set; }
     public virtual Region? Region { get; set; }
-    public virtual InspectionSchedule? Schedule { get; set; }
     public virtual PreMissionAssessment? PreMissionAssessment { get; set; }
     public virtual ICollection<MissionAssignment> Assignments { get; set; } = new List<MissionAssignment>();
     public virtual ICollection<MissionCheckIn> CheckIns { get; set; } = new List<MissionCheckIn>();
@@ -111,39 +111,28 @@ public class Mission : BaseEntity
 
     public void Suspend(string reason)
     {
-        if (Status is not (MissionStatus.Confirmed or MissionStatus.Confirmed or MissionStatus.Ready or MissionStatus.InProgress))
-            throw new InvalidOperationException($"Cannot suspend mission with status {Status}. Only active or preparing missions can be suspended.");
+        if (Status != MissionStatus.InProgress || StartedAt is null)
+            throw new InvalidOperationException("Only a mission in progress that has started can be suspended.");
 
         Status = MissionStatus.Suspended;
         Version++;
         UpdatedAt = DateTime.UtcNow;
     }
 
-    /// <summary>
-    /// Suspended → In Progress when the mission had started. Otherwise the status is recomputed: Pending Acceptance
-    /// while a required member has not accepted (BR-30, BR-32), else Assigned, Preparing or Ready (BR-37).
-    /// </summary>
+    /// <summary>Chỉ tiếp tục nhiệm vụ đã Start; bản ghi đình chỉ cũ chỉ có thể hủy.</summary>
     public void Resume(string? reason = null)
     {
-        if (Status != MissionStatus.Suspended)
-            throw new InvalidOperationException($"Cannot resume mission with status {Status}. Only Suspended missions can be resumed.");
+        if (Status != MissionStatus.Suspended || StartedAt is null)
+            throw new InvalidOperationException("Only a suspended mission that has started can be resumed.");
 
-        if (StartedAt != null)
-        {
-            Status = MissionStatus.InProgress;
-        }
-        else
-        {
-            Status = MissionStatus.Confirmed;
-            RecalculateReadiness();
-        }
+        Status = MissionStatus.InProgress;
         Version++;
         UpdatedAt = DateTime.UtcNow;
     }
 
     public void Postpone(string reason)
     {
-        if (Status is not (MissionStatus.PendingAcceptance or MissionStatus.Confirmed or MissionStatus.Confirmed or MissionStatus.Ready))
+        if (Status != MissionStatus.PendingAcceptance || StartedAt is not null)
             throw new InvalidOperationException($"Cannot postpone mission with status {Status}.");
 
         Status = MissionStatus.Postponed;
@@ -155,7 +144,7 @@ public class Mission : BaseEntity
 
     public void Cancel()
     {
-        if (Status is not (MissionStatus.Draft or MissionStatus.PendingAcceptance or MissionStatus.Confirmed or MissionStatus.Confirmed or MissionStatus.Ready or MissionStatus.Postponed or MissionStatus.Suspended))
+        if (Status is not (MissionStatus.Draft or MissionStatus.PendingAcceptance or MissionStatus.Confirmed or MissionStatus.Ready or MissionStatus.Postponed or MissionStatus.InProgress or MissionStatus.Suspended))
             throw new InvalidOperationException($"Cannot cancel mission with status {Status}.");
         
         Status = MissionStatus.Cancelled;

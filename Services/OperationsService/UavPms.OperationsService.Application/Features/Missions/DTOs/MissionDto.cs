@@ -1,3 +1,5 @@
+using UavPms.OperationsService.Domain.Entities;
+
 namespace UavPms.OperationsService.Application.Features.Missions.DTOs;
 
 public class MissionDto
@@ -5,7 +7,6 @@ public class MissionDto
     public Guid Id { get; set; }
     public string MissionCode { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
-    public string RouteData { get; set; } = string.Empty;
     public Guid AssignedToUserId { get; set; }
     public string AssignedToEmail { get; set; } = string.Empty;
     public string DroneCode { get; set; } = string.Empty;
@@ -13,13 +14,14 @@ public class MissionDto
     public string InspectorEmail { get; set; } = string.Empty;
     public Guid? UavId { get; set; }
     public DateTime? ScheduledStartAt { get; set; }
+    public Guid? ProjectId { get; set; }
+    public string? ProjectCode { get; set; }
+    public string? ProjectName { get; set; }
     public Guid? RegionId { get; set; }
     public string? RegionName { get; set; }
-    public Guid? ScheduleId { get; set; }
     /// <summary>Hồ sơ tiền nhiệm vụ (MF01) sinh ra nhiệm vụ; null khi tạo tay hoặc đã gỡ lúc hủy nhiệm vụ.</summary>
     public Guid? PreMissionAssessmentId { get; set; }
     public string? PreMissionAssessmentCode { get; set; }
-    public string? ScheduleName { get; set; }
     public string MissionType { get; set; } = string.Empty;
     public string Priority { get; set; } = "Normal";
     public string Objective { get; set; } = "PeriodicInspection";
@@ -53,7 +55,6 @@ public class MissionTargetDto
     public Guid TowerId { get; set; }
     public string TowerCode { get; set; } = string.Empty;
     public int Sequence { get; set; }
-    public string InspectionStatus { get; set; } = string.Empty;
     public double? Latitude { get; set; }
     public double? Longitude { get; set; }
     public Guid? RegionId { get; set; }

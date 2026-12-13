@@ -1,0 +1,54 @@
+---
+title: Mission execution
+---
+erDiagram
+    MissionCheckIns {
+        uuid Id PK
+        geometry CheckInLocation
+        timestamptz CheckedInAt
+        uuid MissionId FK
+        text Status
+        uuid UserId FK "-> Users"
+    }
+    MissionFlightLogs {
+        uuid Id PK
+        text ConnectionStatus
+        int FlightDurationSeconds
+        text GpsTrack
+        float MaxAltitudeM
+        float MinBatteryRecorded
+        uuid MissionId FK
+        timestamptz RecordedAt
+    }
+    MissionCommunicationLogs {
+        uuid Id PK
+        text Content
+        uuid MissionId FK
+        uuid SenderId FK "-> Users, nullable"
+        text Type
+    }
+    IncidentReports {
+        uuid Id PK
+        text Description
+        text IncidentType
+        uuid MissionId FK
+        timestamptz ReportedAt
+        uuid ReportedBy FK "-> Users"
+        text Severity
+        text Status
+        uuid TowerId FK "nullable"
+    }
+    Missions {
+        uuid Id PK
+    }
+    UAVs {
+        uuid Id PK
+    }
+    Towers {
+        uuid Id PK
+    }
+    Missions ||--o{ IncidentReports : "MissionId"
+    Towers |o--o{ IncidentReports : "TowerId"
+    Missions ||--o{ MissionCheckIns : "MissionId"
+    Missions ||--o{ MissionCommunicationLogs : "MissionId"
+    Missions ||--o{ MissionFlightLogs : "MissionId"

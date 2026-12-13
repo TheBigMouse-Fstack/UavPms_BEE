@@ -11,7 +11,6 @@ using UavPms.OperationsService.Application.Features.Drones.Queries.GetDrones;
 using UavPms.OperationsService.Application.Features.Drones.Queries.GetDroneStatus;
 using UavPms.OperationsService.Application.Features.FlightControllers;
 using UavPms.OperationsService.Application.Features.FlightControllers.DTOs;
-using UavPms.OperationsService.Application.Features.Telemetry.DTOs;
 using UavPms.Shared.Contracts.Constants;
 
 namespace UavPms.OperationsService.API.Controllers;
@@ -25,18 +24,15 @@ public class DronesController : ControllerBase
     private readonly ISender _mediator;
     private readonly IFlightControllerService _flightControllerService;
     private readonly IUavManagementService _uavManagementService;
-    private readonly IDroneTelemetryService? _telemetryService;
 
     public DronesController(
         ISender mediator,
         IFlightControllerService flightControllerService,
-        IUavManagementService uavManagementService,
-        IDroneTelemetryService? telemetryService = null)
+        IUavManagementService uavManagementService)
     {
         _mediator = mediator;
         _flightControllerService = flightControllerService;
         _uavManagementService = uavManagementService;
-        _telemetryService = telemetryService;
     }
 
     [HttpGet]
@@ -48,6 +44,7 @@ public class DronesController : ControllerBase
         [FromQuery] Guid? regionId,
         [FromQuery] bool? availableOnly,
         [FromQuery] bool detailed = false,
+        [FromQuery] bool includeInactive = false,
         CancellationToken ct = default)
     {
         var opStatus = !string.IsNullOrWhiteSpace(operationalStatus) ? operationalStatus : status;
@@ -56,11 +53,11 @@ public class DronesController : ControllerBase
             !string.IsNullOrWhiteSpace(technicalHealth) || regionId.HasValue)
         {
             var detailedDrones = await _uavManagementService.GetDronesAsync(
-                search, opStatus, technicalHealth, regionId, availableOnly, ct);
+                search, opStatus, technicalHealth, regionId, availableOnly, ct, includeInactive);
             return Ok(detailedDrones);
         }
 
-        return Ok(await _mediator.Send(new GetDronesQuery(availableOnly ?? false), ct));
+        return Ok(await _mediator.Send(new GetDronesQuery(availableOnly ?? false, includeInactive), ct));
     }
 
     [HttpGet("available")]
@@ -84,18 +81,6 @@ public class DronesController : ControllerBase
     public async Task<IActionResult> GetDroneStatus(Guid id, CancellationToken ct = default)
     {
         return Ok(await _mediator.Send(new GetDroneStatusQuery(id), ct));
-    }
-
-    [HttpGet("{droneCode}/telemetry/latest")]
-    public async Task<ActionResult<DroneTelemetryDto>> GetLatestTelemetry(
-        [FromRoute] string droneCode,
-        CancellationToken ct = default)
-    {
-        if (_telemetryService == null)
-            return BadRequest(new { message = "Telemetry service unavailable." });
-
-        var latest = await _telemetryService.GetLatestByDroneCodeAsync(droneCode, ct);
-        return Ok(latest);
     }
 
     [HttpPost]
@@ -122,10 +107,16 @@ public class DronesController : ControllerBase
 
     [HttpDelete("{id:guid}")]
     [Authorize(Roles = UserRoles.AdminAndManager)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> DeleteDrone(Guid id, CancellationToken ct)
     {
         await _uavManagementService.DeleteDroneAsync(id, ct);
-        return Ok(new { message = $"Đã xóa Drone {id} thành công.", droneId = id });
+        return Ok(new { message = $"Đã ngừng hoạt động Drone {id} (deprecated, dùng PUT/PATCH isActive).", droneId = id });
     }
 
     // Analyst không được xem lịch sử BIST/FC; vùng của Drone kiểm tra thêm trong service.

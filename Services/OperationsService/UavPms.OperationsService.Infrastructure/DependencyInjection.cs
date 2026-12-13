@@ -13,11 +13,11 @@ using UavPms.OperationsService.Application.Common.Options;
 using UavPms.OperationsService.Application.Features.Gis.Infrastructure;
 using UavPms.OperationsService.Application.Common.Interfaces;
 using UavPms.OperationsService.Application.Features.Missions;
+using UavPms.OperationsService.Application.Features.Projects;
 using UavPms.OperationsService.Application.Features.Assessments;
 using UavPms.OperationsService.Application.Features.Maintenance;
 using UavPms.OperationsService.Application.Features.FlightControllers;
 using UavPms.OperationsService.Application.Features.Drones;
-using UavPms.OperationsService.Application.Features.Telemetry.DTOs;
 using UavPms.Shared.Contracts.Interfaces;
 
 namespace UavPms.OperationsService.Infrastructure;
@@ -62,10 +62,6 @@ public static class DependencyInjection
             .Bind(configuration.GetSection(RabbitMQOptions.SectionName))
             .ValidateDataAnnotations()
             .ValidateOnStart();
-        services.AddOptions<MqttOptions>()
-            .Bind(configuration.GetSection(MqttOptions.SectionName))
-            .ValidateDataAnnotations()
-            .ValidateOnStart();
 
         // Đăng ký RabbitMQ Connection (conditional - fallback to NoOp)
         var rabbitHost = configuration["RabbitMQ:HostName"];
@@ -103,10 +99,12 @@ public static class DependencyInjection
         services.AddScoped<IMissionRepository, MissionRepository>();
         services.AddScoped<IMissionLifecycleService, MissionLifecycleService>();
         services.AddScoped<IMissionRealtimeNotifier, MissionRealtimeNotifier>();
+        services.AddScoped<IOriginalMediaWriteGate, OriginalMediaWriteGate>();
         services.AddHttpClient();
         services.AddHttpClient<AssessmentWeatherForecast>(client => client.Timeout = TimeSpan.FromSeconds(5));
         services.AddScoped<PreMissionAssessmentService>();
         services.AddScoped<IPreMissionAssessmentService, PreMissionAssessmentService>();
+        services.AddScoped<IInspectionProjectService, InspectionProjectService>();
         services.AddScoped<IDroneTechnicalInspectionService, DroneTechnicalInspectionService>();
         services.AddScoped<IFlightControllerService, FlightControllerService>();
         services.AddScoped<IUavManagementService, UavManagementService>();
@@ -125,13 +123,6 @@ public static class DependencyInjection
 
         // Đăng ký Inspection Media Repository
         services.AddScoped<IInspectionMediaRepository, InspectionMediaRepository>();
-        services.AddSingleton<InMemoryDroneLiveStateService>();
-        services.AddSingleton<IDroneLiveStateService>(sp => sp.GetRequiredService<InMemoryDroneLiveStateService>());
-        // Telemetry RAM-only: gói mới nhất mỗi Drone + tích lũy flight log mỗi nhiệm vụ (không ghi DB).
-        services.AddSingleton<TelemetryRamStore>();
-        services.AddScoped<IDroneTelemetryService, DroneTelemetryService>();
-        services.AddHostedService<MqttDroneConsumer>();
-        services.AddHostedService<DroneTelemetryMaintenanceJob>();
 
         services.AddHostedService<PreMissionAssessmentExpiryJob>();
         services.AddHostedService<SystemSettingDefaultsSeeder>();
@@ -149,10 +140,12 @@ public static class DependencyInjection
         if (minio.IsConfigured)
         {
             services.AddSingleton(_ => MinioFileStorageService.CreateClient(minio));
+            services.AddSingleton<IMediaUrlSigner>(new MinioMediaUrlSigner(minio));
             services.AddScoped<IFileStorageService, MinioFileStorageService>();
         }
         else
         {
+            services.AddSingleton<IMediaUrlSigner>(NoOpMediaUrlSigner.Instance);
             services.AddScoped<IFileStorageService, LocalFileStorageService>();
         }
 
